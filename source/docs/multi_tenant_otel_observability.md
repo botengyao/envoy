@@ -17,7 +17,8 @@ everything that is dropped.
 Envoy already has the three extensions this needs. The design extends them; it does not add a new
 telemetry pipeline. The work is ordered **metrics, then traces, then logs**. Metrics come first
 because one stat sink is shared by every tenant, and its flush is where a busy tenant hurts the
-others today. Section 4 has the step-by-step plan.
+others today. Section 4 says which component to use for what, and what each choice gives up.
+Section 5 has the step-by-step plan.
 
 Some metrics must be recorded by a filter, because only the filter sees the data. The first are the
 GenAI client metrics of the AI protocol manager. They use the same tenant tags, quotas, overflow
@@ -153,7 +154,7 @@ operator's config. Such metrics are recorded by the filter that sees the data.
 
 | Kind of metric | Example | Recorded by | Has a tenant |
 | :--- | :--- | :--- | :--- |
-| Built-in filter stats | `ai_protocol_manager.request_parse_error` | the filter's code | no, see section 5 |
+| Built-in filter stats | `ai_protocol_manager.request_parse_error` | the filter's code | no, see section 6 |
 | Config-defined stats | requests or tokens per tenant and model | the stats access logger | yes |
 | Semantic-convention metrics | `gen_ai.client.inference.duration` per tenant and model | the filter, through the shared recorder (3.3.5) | yes |
 
@@ -507,7 +508,64 @@ access_log:
         value: {string_value: "%DYNAMIC_METADATA(envoy.filters.http.jwt_authn:tenant)%"}
 ```
 
-## 4. Plan
+## 4. When to use what
+
+Section 3 changes several extensions. This section says which one to use for which need, which
+settings matter, and what each design choice gives up.
+
+### 4.1 Components
+
+```mermaid
+flowchart TB
+    Q1{"One request,<br/>or many together?"}
+    Q1 -- "one request" --> Q2{"Detail,<br/>or timing?"}
+    Q2 -- "detail" --> LOG["Log record<br/>OTel access logger (3.5)"]
+    Q2 -- "timing" --> SPAN["Span<br/>tracer (3.4)"]
+    Q1 -- "many together" --> Q3{"About Envoy,<br/>or about a tenant?"}
+    Q3 -- "Envoy" --> BUILT["Built-in filter stats<br/>no tenant"]
+    Q3 -- "a tenant" --> Q4{"Defined by a convention,<br/>or timed inside the stream?"}
+    Q4 -- "no" --> CFG["Config-defined stat<br/>stats access logger (3.3.1)"]
+    Q4 -- "yes" --> FIL["Filter-recorded metric<br/>shared recorder (3.3.5)"]
+```
+
+| Need | Use | Not |
+| :--- | :--- | :--- |
+| Requests, errors or tokens per tenant, from what a request carries when it ends | A config-defined stat in the stats access logger (3.3.1) | A filter change. Config is enough, and the operator picks the names and tags. |
+| A metric that a semantic convention defines, or a time inside the stream such as the first chunk | A metric recorded by the filter through the shared recorder (3.3.5) | The stats access logger. It runs once, at the end of the stream, and sees only `StreamInfo`. |
+| The health of a filter, such as parse errors or limits hit | The filter's built-in stats | Tenant tags. These stats describe Envoy, not a tenant (section 6). |
+| Detail about one request: its ID, the raw model name, an error message | A log record from the OTel access logger (3.5) | A metric. Every new value would be a new series. |
+| Where one request spent its time, across services | A span from the tracer. A filter's own span, such as a GenAI inference span, goes through `modifySpan()` to get the tenant tags (3.4). | A metric. It cannot tie the steps of one request together. |
+| A tenant's data in its own backend, with its own credentials or sampling | The Collector, routing on the `Resource` [O6] | Envoy. Per-tenant exporters are a non-goal (section 6). |
+
+### 4.2 Settings
+
+| Situation | Setting | What it gives up |
+| :--- | :--- | :--- |
+| A few tenants, mostly counters | Scoped mode with default limits (3.3.3) | Nothing. Stats stay visible to admin and to every sink. |
+| Many tenants, or tenant values a client can make up | `max_active_tenants` and `max_series_per_tenant` (3.3.3) | Series past the quota fold into overflow series. Totals stay exact; the detail is lost. |
+| Histograms take too much memory | `histogram_bucket_settings.bins` first, then per-flush delta mode (3.3.4) | `bins` saves little on dense histograms, which grow back. Delta mode is OTLP only, is not in admin or Prometheus, and a failed export loses points. |
+| Tenant metrics and Envoy's own stats in one process | Two OTel sinks: deltas for tenant metrics, cumulative for the rest. Each drops the other's stats with a `DropAction` (3.3.2). | Both sinks walk every snapshot. |
+| A Collector or backend that limits message size | `max_request_bytes`, and `max_resources_per_request: 1` for one tenant per request (3.3.2) | More, smaller requests. |
+| A flush burst overloads the Collector | `max_in_flight_requests` (3.3.2) | Batches still waiting at the next flush are dropped and counted. Cumulative values recover; deltas do not. |
+| A backend that accepts only cumulative values | Deltas from Envoy, converted in the Collector [O8] | A Collector processor that keeps state per series. |
+
+### 4.3 Trade-offs
+
+| Decision | Chosen | Instead of | Because | At the cost of |
+| :--- | :--- | :--- | :--- | :--- |
+| Where tenant support lives | The three existing extensions | A new multi-tenant telemetry extension | There is no second pipeline, and today's users get the fixes. | The same change in three places, until the code is shared (3.6). |
+| How the tenant is found | A filter writes it to metadata or filter state; each signal reads it with a formatter or a custom tag | A tenant resolver extension | It works with any auth filter and needs no new extension point. | The tenant is configured once per signal; 3.7 repeats it four times. |
+| Where the tenant goes on the wire | The `Resource` | An attribute on every item | The Collector can route and limit by tenant [O6], and the tenant is sent once per `Resource`. | Grouping at flush, and a cap on Resources per flush (rule 5). |
+| How metrics leave Envoy | The stats store and the OTel stat sink | An OTLP metrics client in the access logger | One exporter with one set of limits and counters, and the stats are visible to every sink. | Values leave once per flush interval, and names follow stat naming rules. |
+| Where metrics are kept | The stats store (scoped mode) | Per-worker storage (delta mode) | It reuses scope limits and eviction. Delta mode waits for measurements. | Histogram memory, approximate buckets, and the store lock on a series' first use. |
+| How tenant metrics are defined | In config | In each filter's code | No code per metric, and operators choose names and tags. | Config cannot time inside a stream, so a few metrics are code (3.3.5). |
+| How series are limited | One quota per tenant, shared by loggers and filters | A limiter per extension or per filter config | One number to set, and it survives listener updates. | Process-wide state: configs with the same `sharing_name` share one quota. |
+| What happens past the limit | An overflow series | Dropping the value | Totals stay exact, as in the OTel SDK [O2]. | A store hook, and one more series per metric and tenant. |
+| Temporality of tenant metrics | Delta | Cumulative | A tenant series that is evicted and returns would restart with an old start time. | A failed export loses points, and some backends need a conversion. |
+| How a flush is sent | A bounded number of requests in flight; batches still waiting are dropped at the next flush | Everything at once, or an unbounded queue | Memory and Collector load stay bounded. | Drops under sustained overload, all counted. |
+| Client-chosen values, such as the model | Trusted only on 2xx or a router match, else `_OTHER` | The raw value | A client cannot grow the series count. | Unknown models share one series; logs keep the raw value. |
+
+## 5. Plan
 
 One step is one PR. Arrows give the order of work; the tables list what each step needs. The GenAI
 steps need only M5 (G1) and M7 (G5), so they can run next to the trace steps.
@@ -547,7 +605,7 @@ flowchart LR
     Metrics --> GenAI
 ```
 
-### 4.1 Metrics
+### 5.1 Metrics
 
 | Step | Change | New API | Needs |
 | :--- | :--- | :--- | :--- |
@@ -568,7 +626,7 @@ flush time on idle tenants, and a tenant over its quota affects only its own ser
 sink benchmark with mostly idle series, and by an integration test with several tenants and small
 limits.
 
-### 4.2 Traces
+### 5.2 Traces
 
 | Step | Change | New API | Needs |
 | :--- | :--- | :--- | :--- |
@@ -580,7 +638,7 @@ limits.
 Done when spans of two tenants in one flush arrive under two Resources, and every dropped or
 rejected span is counted.
 
-### 4.3 Logs
+### 5.3 Logs
 
 | Step | Change | New API | Needs |
 | :--- | :--- | :--- | :--- |
@@ -591,7 +649,7 @@ rejected span is counted.
 
 Done when log records of two tenants in one flush arrive under two Resources, on gRPC and HTTP.
 
-### 4.4 GenAI metrics
+### 5.4 GenAI metrics
 
 | Step | Change | New API | Needs |
 | :--- | :--- | :--- | :--- |
@@ -605,7 +663,7 @@ Done when streamed and non-streamed requests produce the expected metrics with O
 model names cannot grow the series count, and two tenants get separate series and quotas. Checked
 by an integration test, and by a benchmark of the request path with metrics on and off.
 
-## 5. Non-goals
+## 6. Non-goals
 
 - MCP trace-context propagation and span re-parenting. That is a separate proposal.
 - GenAI semantic conventions for spans. Their attributes have a separate plan. The GenAI metrics are
@@ -615,7 +673,7 @@ by an integration test, and by a benchmark of the request path with metrics on a
 - Tenant labels on the built-in stats of filters, the fixed counters each filter declares.
 - A background thread for sink serialization. M1 and M3 remove most of that work, so measure first.
 
-## 6. Open questions
+## 7. Open questions
 
 1. **Limit fields.** The plan adds the same three field names to each extension's config. Is one
    shared `OtlpBatchLimits` message better, at the cost of a new common proto package and an item
@@ -636,7 +694,7 @@ by an integration test, and by a benchmark of the request path with metrics on a
 9. **On by default.** Should the GenAI metrics turn on whenever token usage extraction is
    configured, or stay opt-in as proposed here?
 
-## 7. References
+## 8. References
 
 Envoy:
 
@@ -682,6 +740,7 @@ OpenTelemetry:
 - [O6] Collector routing connector.
 - [O7] GenAI semantic conventions, including the client inference metrics and MCP (development
   status).
+- [O8] Collector delta-to-cumulative processor.
 
 [E1]: ../common/http/conn_manager_impl.cc
 [E2]: ../extensions/tracers/opentelemetry/tracer.cc
@@ -712,3 +771,4 @@ OpenTelemetry:
 [O5]: https://opentelemetry.io/docs/specs/otel/trace/sdk/#batching-processor
 [O6]: https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/connector/routingconnector
 [O7]: https://github.com/open-telemetry/semantic-conventions-genai
+[O8]: https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/deltatocumulativeprocessor
