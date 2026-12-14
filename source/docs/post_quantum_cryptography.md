@@ -5,20 +5,102 @@
 
 In December 2026 the NSA issued an advisory urging an
 [immediate transition to post-quantum cryptography (PQC)](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
-The advisory is aimed primarily at owners and operators of National Security Systems, but it is
-being read across the industry as a signal to accelerate. In its
-[PQC update](https://istio.io/latest/blog/2026/pqc-update/), the Istio project summarizes the
-advisory's guidance as follows: 256-bit elliptic-curve algorithms such as P-256, X25519, and Ed25519
-should be treated as weakened; RSA-3072 and P-384 are acceptable as an interim step; ML-KEM and
-ML-DSA are the target.
+The advisory is aimed primarily at National Security Systems, but the whole industry has taken it
+as a signal to move faster. In its [PQC update](https://istio.io/latest/blog/2026/pqc-update/), the
+Istio project summarizes the guidance as follows:
 
-Envoy terminates TLS at the edge, in API gateways, and in the data plane of service meshes such as
-Istio and Envoy Gateway, so it is one of the highest-leverage places to roll out cryptographic
-changes without touching application code. This post covers what Envoy ships today, how to enable
-and *verify* post-quantum protection, the performance and interoperability trade-offs, and the
-community work that extends PQC beyond key exchange.
+* 256-bit elliptic curves (P-256, X25519, Ed25519) should be treated as weakened.
+* RSA-3072 and P-384 are acceptable as an interim step.
+* The post-quantum algorithms ML-KEM and ML-DSA are the target.
 
-The most important point up front:
+Envoy handles TLS for edge proxies, API gateways, and service meshes such as Istio and Envoy
+Gateway, so a change in Envoy can protect a whole fleet without touching application code. This
+post explains what PQC means for Envoy users in plain terms, what Envoy already does, and what we
+recommend you do next.
+
+## TL;DR
+
+* **Envoy 1.40+ already offers post-quantum key exchange by default** (`X25519MLKEM768`), and
+  modern browsers use it automatically.
+* **Envoy 1.40 does not use it towards your backends by default**, because upstream connections
+  default to TLS 1.2. Allow TLS 1.3 upstream (one line of config), or wait for Envoy 1.41, which
+  makes TLS 1.3 the upstream default.
+* **Measure every hop.** A gateway can be post-quantum on the browser side and classical on the
+  backend side. Two access log fields show you which is which.
+* **Keep Envoy's default settings** unless you have a policy reason not to. The defaults balance
+  security, speed, and compatibility.
+* **Post-quantum certificates and tokens (ML-DSA) are next.** That work is in progress in the
+  community.
+
+---
+
+## The Problem in Plain Terms
+
+A TLS connection does two jobs:
+
+1. **Agree on a secret key** (*key exchange*), so that nobody else can read the traffic.
+2. **Prove who you are** (*authentication*, using certificates and signatures), so that you are
+   not talking to an impostor.
+
+A future quantum computer could break the math behind today's key exchange (elliptic curves such
+as X25519 and P-256) and today's signatures (RSA, ECDSA).
+
+**Key exchange is the urgent part.** An attacker can record your encrypted traffic today and keep
+it until they can break the key exchange, then read everything. This is called *"harvest now,
+decrypt later"*: it is like photocopying sealed letters today and opening them years later when
+someone invents a master key. Only post-quantum key exchange that you deploy *now* protects
+today's traffic.
+
+**Authentication is less urgent, but slower to change.** A signature only has to hold up during
+the handshake. Forging it years later does not expose old traffic. However, changing certificates,
+certificate authorities, and token formats across an ecosystem takes years.
+
+### Key terms
+
+| Term | What it means |
+|---|---|
+| **ML-KEM** | The NIST post-quantum key exchange algorithm ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)) |
+| **ML-DSA** | The NIST post-quantum signature algorithm ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), used in certificates and tokens |
+| **`X25519MLKEM768`** | A *hybrid* key exchange that runs classical X25519 and ML-KEM-768 together ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)). It is what browsers and Envoy use today. |
+| **`MLKEM1024`** | *Pure* post-quantum key exchange (no classical part), required by strict CNSA 2.0 profiles. It is a different option from the hybrid, and the two are not interchangeable. |
+| **TLS group** | The key exchange method a connection uses. Envoy calls these `ecdh_curves`. |
+| **HelloRetryRequest (HRR)** | When the client guessed the wrong group, the server asks it to try again. This costs one extra network round trip. |
+| **CNSA** | The NSA's algorithm requirements for national security systems |
+
+**Why hybrid?** The connection stays secure as long as *either* algorithm holds
+([RFC 9954](https://www.rfc-editor.org/rfc/rfc9954.html)). If ML-KEM turns out to have a flaw,
+X25519 still protects you; if a quantum computer breaks X25519, ML-KEM still protects you. This is
+why hybrid is the safe default during the transition.
+
+---
+
+## Where Envoy Stands Today
+
+| | Envoy 1.39 | Envoy 1.40 | Envoy 1.41 (in development) |
+|---|---|---|---|
+| Post-quantum key exchange offered to **clients** by default | opt-in | ✅ | ✅ |
+| Post-quantum key exchange used towards **backends** by default | ❌ | ❌ (upstream defaults to TLS 1.2) | ✅ (upstream defaults to TLS 1.3) |
+| P-384 accepted as a classical fallback by default | ❌ | ❌ | ✅ |
+| HTTP/3 (QUIC) listeners follow your group and policy settings | ❌ | ❌ | ✅ |
+| Logs and metrics that show which key exchange was used | logs ✅ | logs ✅ | logs ✅, plus new metrics |
+| CNSA policy presets | ✅ | ✅ | ✅ |
+
+Envoy uses BoringSSL
+([`0.20260929.0` on `main`](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/MODULE.bazel#L18-L20))
+for its cryptography. Post-quantum key exchange is *offered*, not *forced*: if the other side does
+not support it, the connection falls back to classical key exchange instead of failing.
+
+### Both sides of the proxy
+
+Envoy terminates TLS, so the client-to-Envoy connection and the Envoy-to-backend connection each
+choose their key exchange independently:
+
+```text
+Browser ──── TLS 1.3, X25519MLKEM768 ────▶ Envoy ──── TLS 1.2, X25519 ────▶ payment-service
+            (post-quantum protected)                  (classical only)
+```
+
+This picture is exactly what a default Envoy 1.40 gateway looks like.
 
 > An Envoy gateway can negotiate post-quantum hybrid key exchange with a browser while still using
 > classical key exchange to reach its upstream services. Understanding and verifying both sides of
@@ -26,352 +108,344 @@ The most important point up front:
 
 ---
 
-## Why PQC Matters Now
+## Recommendations for Envoy Operators
 
-* **Key exchange is urgent.** An attacker can record TLS traffic today and decrypt it later once
-  the key exchange can be broken ("harvest now, decrypt later"). Protecting confidentiality
-  requires post-quantum key exchange *now*.
-* **Authentication is less urgent, but slower to migrate.** A signature only has to be unforgeable
-  at handshake time, so breaking it later does not expose past traffic. However, certificate
-  chains, issuers, and token formats take years to change across an ecosystem.
+### 1. Upgrade to Envoy 1.40 or later
 
-Envoy is ahead on the first and actively working on the second.
+Envoy 1.40 adds `X25519MLKEM768` to the default groups for both listeners and clusters, including
+FIPS builds ([release notes](https://www.envoyproxy.io/docs/envoy/v1.40.0/version_history/v1.40/v1.40.0)).
+For most users, upgrading is the single biggest step, and it requires no configuration.
 
----
+If you cannot upgrade yet, 1.33–1.39 with a standard (non-FIPS) BoringSSL build can opt in by
+setting `ecdh_curves: [X25519MLKEM768, X25519, P-256]`. Older FIPS builds use an older certified
+crypto module and may not support ML-KEM.
 
-## What Envoy Supports Today
+### 2. On Envoy 1.40, allow TLS 1.3 towards your backends
 
-Envoy builds on BoringSSL (currently
-[`0.20260929.0` on `main`](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/MODULE.bazel#L18-L20)),
-which implements ML-KEM ([NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)) and ML-DSA
-([NIST FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)).
-
-| Capability | 1.39 | 1.40 | `main` (1.41-dev) |
-|---|---|---|---|
-| `X25519MLKEM768` in default TLS groups ([#1](#1-hybrid-post-quantum-key-exchange-is-available-by-default)) | opt-in via `ecdh_curves` | ✅ | ✅ |
-| `P-384` appended to default groups ([#49887](https://github.com/envoyproxy/envoy/pull/49887)) | — | — | ✅ |
-| Upstream default maximum TLS version | TLS 1.2 | TLS 1.2 | **TLS 1.3** |
-| `CNSA1_202603` / `CNSA2_202603` policy presets | ✅ | ✅ | ✅ |
-| `%DOWNSTREAM_TLS_GROUP%` / `%UPSTREAM_TLS_GROUP%` ([#44347](https://github.com/envoyproxy/envoy/pull/44347)) | ✅ | ✅ | ✅ |
-| P-384 / P-521 ECDSA certificates on QUIC listeners ([#46701](https://github.com/envoyproxy/envoy/pull/46701)) | — | ✅ | ✅ |
-| Per-certificate `tls_params` (TCP TLS only) | — | ✅ | ✅ |
-| QUIC listeners apply `ecdh_curves` and `compliance_policies` ([#49859](https://github.com/envoyproxy/envoy/pull/49859)) | — | — | ✅ |
-| `ssl.hello_retry_requests.*`, `ssl.local_sigalgs.*`, `ssl.certificate.<name>.selected`, TLS stats for QUIC | — | — | ✅ |
-| `JwtProvider.allowed_algorithms` ([#48830](https://github.com/envoyproxy/envoy/pull/48830)) | — | — | ✅ |
-| SPIFFE certificate validator promoted to stable ([#48986](https://github.com/envoyproxy/envoy/pull/48986)) | — | — | ✅ |
-
-### 1. Hybrid Post-Quantum Key Exchange Is Available by Default
-
-Starting in [Envoy 1.40](https://www.envoyproxy.io/docs/envoy/v1.40.0/version_history/v1.40/v1.40.0),
-`X25519MLKEM768` is included in the default key exchange groups for both downstream and upstream
-TLS contexts, including FIPS builds. This hybrid group, standardized in
-[RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html), combines classical X25519 with
-ML-KEM-768. As analyzed in [RFC 9954](https://www.rfc-editor.org/rfc/rfc9954.html), the resulting
-shared secret is designed to remain secure as long as at least one of the two components remains
-unbroken.
-
-Negotiating this group requires **TLS 1.3 and support from both peers**. It is *available* by
-default, not *enforced*: peers without ML-KEM support negotiate a classical group instead.
-
-On `main`, [#49887](https://github.com/envoyproxy/envoy/pull/49887) also appends `P-384` as the
-least-preferred group. This change came out of
-[a production incident](https://github.com/envoyproxy/envoy/pull/49887#issuecomment-7468311028):
-Envoy clients on the default groups could not connect over TLS 1.2 to servers that had rolled out
-ECDSA P-384 certificates. The resulting
-[defaults](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/source/common/tls/context_config_impl.cc#L368-L382) are:
-
-| Build | 1.40 | `main` (1.41-dev) |
-|---|---|---|
-| Standard | `X25519MLKEM768:X25519:P-256` | `X25519MLKEM768:X25519:P-256:P-384` |
-| BoringSSL FIPS | `X25519MLKEM768:P-256` | `X25519MLKEM768:P-256:P-384` |
-
-Both changes can be reverted without rewriting configuration, using the runtime guards
-`envoy.reloadable_features.pqc_default_ecdh_curves` and
-`envoy.reloadable_features.p384_default_ecdh_curves`. This matters during fleet rollouts if a
-legacy middlebox mishandles the larger `ClientHello` (see
-[Trade-Offs](#performance-and-interoperability-trade-offs)).
-
-### 2. Upstream TLS 1.3 by Default (1.41-dev)
-
-In Envoy 1.40, upstream TLS contexts default to a maximum of TLS 1.2. BoringSSL does not even
-advertise post-quantum groups on a connection whose maximum version is below TLS 1.3
-([`extensions.cc`](https://github.com/google/boringssl/blob/0.20260929.0/ssl/extensions.cc#L2747-L2754)),
-so **Envoy 1.40 upstream TCP connections do not use hybrid key exchange unless TLS 1.3 is
-explicitly allowed**.
-
-On `main`, the
-[upstream default maximum is TLS 1.3](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/source/common/tls/context_config_impl.cc#L353-L354)
-when `tls_maximum_protocol_version` is unset (guarded by
-`envoy.reloadable_features.default_client_tls_max_version_is_1_3`). This change *enables*
-upstream hybrid key exchange; it does not guarantee it, because the upstream must also support
-TLS 1.3 and ML-KEM.
-
-> **Operational note.** With TLS 1.3, an upstream that rejects Envoy's mTLS client certificate does
-> so *after* the connection is established. The rejection is reported as a reset rather than a
-> connection failure, which changes the behavior of `connect-failure` retries, TCP proxy
-> `max_connect_attempts`, TCP health checks, the `upstream_cx_connect_fail` statistic, and outlier
-> detection. See the
-> [changelog entry](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/changelogs/current/behavior_changes/tls__default-client-max-version-tls-1-3.rst).
-> The same applies on 1.40 if you set `tls_maximum_protocol_version: TLSv1_3` explicitly.
-
-### 3. Built-in TLS Policy Presets for CNSA Deployments (1.39+)
-
-[`TlsParameters.compliance_policies`](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/api/envoy/extensions/transport_sockets/tls/v3/common.proto#L48-L97)
-exposes BoringSSL policy presets. The policy is applied last and overrides other TLS parameters.
-
-* **`CNSA1_202603`** (transitional): TLS 1.2 or 1.3; `MLKEM1024` or `P-384` for key agreement,
-  preferring `MLKEM1024`; ECDSA P-384/SHA-384 or RSA/SHA-384 handshake signatures.
-* **`CNSA2_202603`** (strict): TLS 1.3 only, AES-256-GCM, and **pure `MLKEM1024`** key agreement.
-  Handshake signatures are still classical (ECDSA P-384/SHA-384 or RSA/SHA-384).
-
-Operators should know about several caveats before enabling these presets:
-
-* **These policies help, but they do not guarantee compliance.** Enabling a policy alone does not
-  make a deployment CNSA-compliant. Certificate chains, signature algorithms, key sizes, and
-  cryptographic module validation are all out of scope. Envoy's API documentation says the same.
-* **`CNSA2_202603` is a key-exchange preset, not a full CNSA 2.0 TLS profile.** The current
-  [CNSA 2.0 TLS profile draft](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/07/)
-  (§8) requires ML-DSA-87 signatures and certificates. Envoy cannot serve those yet (see
-  [Beyond Key Exchange](#beyond-key-exchange)).
-* **The `CNSA1_202603` TLS 1.2 cipher list allows a suite without forward secrecy.** In BoringSSL
-  `0.20260929.0` it also includes `TLS_RSA_WITH_AES_256_GCM_SHA384`
-  ([`ssl_lib.cc`](https://github.com/google/boringssl/blob/0.20260929.0/ssl/ssl_lib.cc#L3832-L3871)).
-  This static-RSA key transport suite does not provide forward secrecy (see
-  [RFC 9325 §4.1](https://www.rfc-editor.org/rfc/rfc9325.html#section-4.1)). Envoy's API comment
-  lists only the ECDHE suites.
-* **`MLKEM1024` and `X25519MLKEM768` are different TLS groups**
-  ([`ssl_key_share.cc`](https://github.com/google/boringssl/blob/0.20260929.0/ssl/ssl_key_share.cc#L348-L355)).
-  Browsers offer the hybrid group, not pure `MLKEM1024`. A `CNSA2_202603` listener therefore
-  rejects essentially all browsers. The following table shows what an Envoy client gets against a
-  CNSA-configured server:
-
-  | Envoy client groups | Server policy | Result |
-  |---|---|---|
-  | 1.40 default | `CNSA1_202603` | ❌ no common group, handshake fails |
-  | `main` default (P-384 last) | `CNSA1_202603` | ⚠️ classical `P-384` |
-  | Any default | `CNSA2_202603` | ❌ handshake fails |
-
-* **QUIC applies only part of a policy.** On `main`, QUIC listeners apply a policy's groups but
-  not its server signature algorithm restrictions.
-
-### 4. Extending TLS Policy and Observability to QUIC / HTTP/3
-
-Several changes on `main` narrow the gap between TCP TLS and QUIC. Parity is **not complete
-yet**. The following table shows what applies on `main`:
-
-| Feature | TCP TLS | Downstream QUIC |
-|---|---|---|
-| `ecdh_curves` ([#49859](https://github.com/envoyproxy/envoy/pull/49859)) | ✅ | ✅ |
-| Groups from `compliance_policies` | ✅ | ✅ |
-| `signature_algorithms` | ✅ | ❌ ([API](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/api/envoy/extensions/transport_sockets/tls/v3/common.proto#L215-L223)) |
-| Policy server signature restrictions | ✅ | ❌ |
-| Per-certificate `tls_params` | ✅ | ❌ ([API](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/api/envoy/extensions/transport_sockets/tls/v3/common.proto#L346-L347)) |
-| `ssl.curves.*`, `ssl.hello_retry_requests.*`, `ssl.sigalgs.*` ([#49856](https://github.com/envoyproxy/envoy/pull/49856)) | ✅ | ✅ |
-| `ssl.local_sigalgs.*` | ✅ | ❌ ([source](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/source/common/tls/context_impl.cc#L604-L615)) |
-| `ssl.certificate.<name>.selected` ([#49857](https://github.com/envoyproxy/envoy/pull/49857)) | ✅ | ✅ |
-
-Some related identity hardening also lands on `main`:
-
-* [`JwtProvider.allowed_algorithms`](https://github.com/envoyproxy/envoy/pull/48830) rejects tokens
-  whose `alg` is not allowlisted before any key is tried.
-* The `SPIFFECertValidatorConfig` workload identity validator has been
-  [promoted to stable](https://github.com/envoyproxy/envoy/pull/48986).
-
----
-
-## Understanding Both Sides of the Proxy
-
-The proxy terminates TLS, so each hop negotiates its own key exchange independently:
-
-| | Envoy 1.40 | Envoy 1.41-dev |
-|---|---|---|
-| Downstream default maximum TLS version | TLS 1.3 | TLS 1.3 |
-| Upstream default maximum TLS version | TLS 1.2 | TLS 1.3 |
-| `X25519MLKEM768` in default groups | ✅ | ✅ |
-| Downstream can negotiate hybrid by default | ✅ | ✅ |
-| Upstream TCP can negotiate hybrid by default | ❌ | ✅ |
-| PQC enforced | ❌ | ❌ |
-
-A browser-to-gateway hop can be protected while the gateway-to-service hop is not. The only way
-to know is to measure each hop.
-
----
-
-## How to Enable and Verify PQC
-
-### Step 1: Upgrade to 1.40+ and Allow TLS 1.3 Upstream
-
-On Envoy 1.40, add this to the `common_tls_context` of each cluster's existing
-`UpstreamTlsContext`:
+Post-quantum key exchange requires TLS 1.3. In Envoy 1.40, upstream connections default to a
+maximum of TLS 1.2, and BoringSSL does not even offer post-quantum groups below TLS 1.3
+([source](https://github.com/google/boringssl/blob/0.20260929.0/ssl/extensions.cc#L2747-L2754)).
+Add one setting to each cluster's existing TLS configuration:
 
 ```yaml
-# Merge into the existing UpstreamTlsContext.common_tls_context.
+# Merge into the existing UpstreamTlsContext.common_tls_context of each cluster.
 # Keep your existing validation_context, SNI and client certificate settings.
 tls_params:
   tls_maximum_protocol_version: TLSv1_3
 ```
 
-> **Do not copy a bare `UpstreamTlsContext` from a blog post.** Without a validation context, an
-> upstream TLS context does not verify the server certificate. Change only `tls_params` in a
-> configuration that already validates its peer.
+Backends that only support TLS 1.2 keep working, because the minimum version stays TLS 1.2.
+Envoy 1.41 makes TLS 1.3 the
+[upstream default](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/source/common/tls/context_config_impl.cc#L353-L354),
+so this step goes away after you upgrade.
 
-Unless you have a specific policy requirement, leave `ecdh_curves` unset so that you keep Envoy's
-defaults and pick up future improvements. Operators on 1.33–1.39 with a standard (non-FIPS)
-BoringSSL build can opt in by setting `ecdh_curves` explicitly to
-`X25519MLKEM768:X25519:P-256` (BoringSSL already
-[supported the group](https://github.com/google/boringssl/blob/58f3bc83230d2958bb9710bc910972c4f5d382dc/ssl/ssl_key_share.cc#L376-L385)
-in 1.33). Older FIPS builds use an older validated module and may not support ML-KEM.
+> **Do not copy a complete TLS example from a blog post, including this one.** An
+> `UpstreamTlsContext` without a validation context does not check the backend's certificate.
+> Change only `tls_params` in a configuration that already validates its peer.
 
-If you want to remove the weakened 256-bit groups, Istio's update recommends
-`[X25519MLKEM768, P-384]`. Before you adopt that list, read the
-[trade-offs below](#performance-and-interoperability-trade-offs): clients that support neither
-ML-KEM nor P-384 can no longer connect.
+**Watch for one behavior change.** With TLS 1.3, a backend that rejects Envoy's mTLS client
+certificate does so *after* the connection is established. Envoy therefore sees a reset instead of
+a connection failure, which affects `connect-failure` retries, TCP proxy `max_connect_attempts`,
+TCP health checks, the `upstream_cx_connect_fail` statistic, and outlier detection
+([details](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/changelogs/current/behavior_changes/tls__default-client-max-version-tls-1-3.rst)).
+If you rely on these mechanisms to catch certificate problems, test before rolling out.
 
-### Step 2: Verify Each Hop with Access Logs
+### 3. Keep the default groups
 
-The `%DOWNSTREAM_TLS_GROUP%` and `%UPSTREAM_TLS_GROUP%` operators (1.39+) record the negotiated
-group on each side of the proxy:
+Leave `ecdh_curves` unset unless a policy requires otherwise. The
+[defaults](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/source/common/tls/context_config_impl.cc#L368-L382)
+are ordered so that most handshakes succeed on the first try:
+
+| Build | Envoy 1.40 | Envoy 1.41 |
+|---|---|---|
+| Standard | `X25519MLKEM768:X25519:P-256` | `X25519MLKEM768:X25519:P-256:P-384` |
+| FIPS | `X25519MLKEM768:P-256` | `X25519MLKEM768:P-256:P-384` |
+
+If you set `ecdh_curves` yourself, you stop receiving future improvements to the defaults, and
+the order of the list matters for performance (see
+[Why the order of groups matters](#why-the-order-of-groups-matters)).
+
+### 4. Verify every hop
+
+Add the negotiated TLS version and group for both sides to your access log format (available
+since 1.39):
 
 ```text
 down=%DOWNSTREAM_TLS_VERSION%/%DOWNSTREAM_TLS_GROUP% up=%UPSTREAM_TLS_VERSION%/%UPSTREAM_TLS_GROUP% cluster=%UPSTREAM_CLUSTER%
 ```
 
-Suppose a log line reads:
+Here is how to read the results:
 
-```text
-down=TLSv1.3/X25519MLKEM768 up=TLSv1.3/X25519 cluster=payment-service
-```
+| Log line | Meaning |
+|---|---|
+| `down=TLSv1.3/X25519MLKEM768 up=TLSv1.3/X25519MLKEM768` | Both hops are post-quantum protected |
+| `down=TLSv1.3/X25519MLKEM768 up=TLSv1.2/X25519` | The backend hop is classical: allow TLS 1.3 upstream (step 2) or upgrade the backend |
+| `down=TLSv1.3/X25519MLKEM768 up=TLSv1.3/X25519` | The backend supports TLS 1.3 but either lacks ML-KEM or prefers a classical group: upgrade or reconfigure the backend's TLS stack |
+| `down=TLSv1.3/X25519 ...` | This client does not offer post-quantum key exchange, for example an old client library |
 
-This line means the external connection is protected by hybrid key exchange, but the connection
-to `payment-service` still uses classical key exchange.
-
-To check a listener from outside, use OpenSSL 3.5 or later:
+To spot-check a listener from your laptop, use OpenSSL 3.5 or later:
 
 ```shell
 openssl s_client -connect gateway.example.com:443 -tls1_3 -groups X25519MLKEM768 </dev/null 2>&1 \
   | grep -E 'Negotiated TLS1.3 group|Temp Key'
 ```
 
-### Step 3: Audit with Statistics Before Tightening Policies
+For fleet-wide numbers, use the TLS statistics on listeners and clusters (see
+[Reading the metrics correctly](#reading-the-metrics-correctly)):
 
-The following statistics are described in the
-[TLS statistics docs](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/docs/root/_include/ssl_stats.rst#L18-L26):
+* `ssl.curves.X25519MLKEM768` versus `ssl.curves.X25519` shows how many handshakes are post-quantum.
+* `ssl.hello_retry_requests.<group>` (1.41) shows how often a group mismatch costs an extra round
+  trip.
 
-| Statistic | What it counts |
+### 5. Roll out gradually and know your off switch
+
+The `ClientHello` grows by about 1.2 KB with hybrid key exchange, and it often no longer fits in
+one network packet. Some old firewalls and middleboxes handle this poorly. To roll out safely:
+
+* Canary first, especially on paths through corporate networks or legacy appliances.
+* Watch `ssl.connection_error` and your handshake failure rates.
+* Know the runtime guards that turn each change off without rewriting configuration:
+
+| Runtime guard | What setting it to `false` does |
 |---|---|
-| `ssl.curves.<curve>` | Successful handshakes that negotiated `<curve>` |
-| `ssl.hello_retry_requests.<curve>` | Successful TLS 1.3 handshakes on `<curve>` that needed a HelloRetryRequest ([#49901](https://github.com/envoyproxy/envoy/pull/49901)) |
-| `ssl.sigalgs.<alg>` | Handshake signature algorithm used by the peer |
-| `ssl.local_sigalgs.<alg>` | Handshake signature algorithm used by Envoy (TCP TLS only; resumed sessions not counted) ([#49642](https://github.com/envoyproxy/envoy/pull/49642)) |
-| `ssl.certificate.<name>.selected` | Times a listener selected each certificate, including resumptions and handshakes that fail after selection. Name it with `TlsCertificate.name` ([#49855](https://github.com/envoyproxy/envoy/pull/49855)) |
+| `envoy.reloadable_features.pqc_default_ecdh_curves` | Removes `X25519MLKEM768` from the default groups |
+| `envoy.reloadable_features.p384_default_ecdh_curves` | Removes the P-384 fallback (1.41) |
+| `envoy.reloadable_features.default_client_tls_max_version_is_1_3` | Restores TLS 1.2 as the upstream maximum (1.41) |
+| `envoy.reloadable_features.quic_apply_tls_params` | Restores the previous HTTP/3 behavior (1.41) |
 
-Keep three caveats in mind when you read these statistics:
+The group and version guards are read when a TLS context is created, so a change applies to
+listeners and clusters created or updated afterwards. Setting them in the bootstrap is the most
+predictable approach:
 
-* **Handshakes are not traffic.** HTTP/2 and HTTP/3 multiplex many requests over one connection, so
-  handshake ratios do not equal request or byte ratios.
-* **Not every HelloRetryRequest is a group mismatch.** On the client side, a HelloRetryRequest can
-  also be a server asking only for a cookie. Builds that use OpenSSL instead of BoringSSL do not
-  count HelloRetryRequests at all.
-* **The negotiated group is not the peer's capability.** A connection on `X25519` may come from a
-  PQC-capable peer, depending on both sides' preference lists.
+```yaml
+layered_runtime:
+  layers:
+  - name: static
+    static_layer:
+      envoy.reloadable_features.pqc_default_ecdh_curves: false
+```
+
+### 6. Tighten only after you have data
+
+Removing the weakened classical groups (X25519, P-256) is the next step after "post-quantum when
+possible". Istio recommends `[X25519MLKEM768, P-384]` for gateways that want to do this. Before you
+follow suit in Envoy, keep in mind:
+
+* Clients that support neither ML-KEM nor P-384 can no longer connect at all.
+* Classical clients that list P-384 but send only an X25519 or P-256 key share need an extra round
+  trip.
+* P-384 costs more CPU than X25519.
+
+Use `%DOWNSTREAM_TLS_GROUP%` and `ssl.curves.*` to find out who would be affected, and start with
+internal hops where you control both ends.
+
+### 7. Use CNSA presets only where you control both ends
+
+`compliance_policies: [CNSA1_202603]` or `[CNSA2_202603]` locks a connection down to
+CNSA-style algorithms. These presets are useful for closed, regulated environments, but they are
+**not** a general-purpose hardening switch:
+
+* **`CNSA2_202603` accepts only pure `MLKEM1024`.** Browsers offer the hybrid
+  `X25519MLKEM768`, so a public-facing `CNSA2_202603` listener rejects essentially every browser.
+* **Envoy's default client settings do not match these presets either.** Against a
+  `CNSA1_202603` server, an Envoy 1.40 client fails to connect, and an Envoy 1.41 client connects
+  with classical P-384 only.
+* **A preset is not a compliance guarantee.** Certificates, signature algorithms, key sizes, and
+  certified crypto modules are still your responsibility. See [the details](#cnsa-presets-in-detail)
+  for further caveats.
+
+### 8. Prepare your certificates
+
+Post-quantum certificates are not ready for production in Envoy yet. In the meantime:
+
+* Follow the interim guidance: move to **ECDSA P-384 or RSA-3072+** certificates where your
+  clients support them.
+* Give certificates names with `TlsCertificate.name` (1.41) and watch
+  `ssl.certificate.<name>.selected` to see which certificate clients actually receive.
+* Envoy 1.40 supports P-384 and P-521 certificates on HTTP/3 listeners
+  ([#46701](https://github.com/envoyproxy/envoy/pull/46701)).
+* If you serve several certificates for the same name, evaluate the key-type preference added in
+  [#49878](https://github.com/envoyproxy/envoy/pull/49878). It is behind
+  `envoy.reloadable_features.tls_certificate_key_preference`, which is off by default.
+
+### 9. Harden token verification
+
+* Restrict JWT signing algorithms with
+  [`JwtProvider.allowed_algorithms`](https://github.com/envoyproxy/envoy/pull/48830) (1.41).
+* Once ML-DSA JWT support lands, plan for much larger tokens. You will likely need to raise
+  `jwt_max_token_size` for the JWT cache to remain effective (see
+  [Post-quantum tokens](#post-quantum-tokens)).
+
+### Quick guide by deployment
+
+| Deployment | Recommendation |
+|---|---|
+| **Internet-facing gateway** | Upgrade to 1.40+. Keep the defaults. Log `%DOWNSTREAM_TLS_GROUP%`. Do not enable CNSA presets. |
+| **Gateway to internal backends** | On 1.40, allow TLS 1.3 upstream. Log `%UPSTREAM_TLS_GROUP%`. Upgrade backends that still negotiate classical key exchange. |
+| **Service mesh (Envoy on both ends)** | Upgrade both sides. This is the easiest place to tighten to `[X25519MLKEM768, P-384]` later, because you control every client. |
+| **Egress to third-party APIs** | Allow TLS 1.3 and keep the default groups. Many external services will stay classical for a while. Measure and track them. |
+| **Regulated or closed environments** | Consider CNSA presets after testing every client, and check certificate and module requirements separately. |
+| **FIPS builds** | Use 1.40+ and keep the FIPS defaults, which already include `X25519MLKEM768`. |
+
+### Checklist
+
+- [ ] Running Envoy 1.40+ (or 1.41 when it is released)
+- [ ] On 1.40: `tls_maximum_protocol_version: TLSv1_3` on upstream clusters
+- [ ] `ecdh_curves` left unset, unless a policy requires otherwise
+- [ ] Access logs include `%DOWNSTREAM_TLS_GROUP%` and `%UPSTREAM_TLS_GROUP%`
+- [ ] Dashboard for `ssl.curves.*` on listeners and clusters
+- [ ] Rollback plan using the runtime guards
+- [ ] Certificate plan: P-384 or RSA-3072+ now, ML-DSA later
 
 ---
 
-## Performance and Interoperability Trade-Offs
+## Under the Hood
+
+This section is for readers who want the details behind the recommendations.
+
+### Why the order of groups matters
+
+To save a round trip, a TLS 1.3 client guesses which group the server will choose and sends a key
+share for that group up front. By default, BoringSSL sends two key shares: one for the first group
+in the list, and one for the first group of the other kind (post-quantum versus classical)
+([source](https://github.com/google/boringssl/blob/0.20260929.0/ssl/extensions.cc#L2441-L2462)):
+
+| Client group order | Key shares sent up front |
+|---|---|
+| `X25519MLKEM768:X25519:P-256:P-384` (default) | `X25519MLKEM768` + `X25519` |
+| `X25519MLKEM768:P-384:X25519:P-256` | `X25519MLKEM768` + `P-384` |
+
+With the second order, every full handshake computes a P-384 key share, which costs more CPU.
+Servers that prefer X25519 also send a HelloRetryRequest, adding a round trip.
+
+This is why [#49887](https://github.com/envoyproxy/envoy/pull/49887) added P-384 *last*. The change
+came out of
+[a production incident](https://github.com/envoyproxy/envoy/pull/49887#issuecomment-7468311028)
+in which Envoy clients could not reach servers with P-384 certificates over TLS 1.2. Appending
+P-384 fixed that without changing any handshake that already worked. Greg Greenway's
+[analysis](https://github.com/envoyproxy/envoy/pull/49887#issuecomment-7465351725) covers the
+trade-offs of going further: CPU, retries, and pure `MLKEM1024` on upstreams.
+[RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) defines a P-384 hybrid
+(`SecP384r1MLKEM1024`), but BoringSSL does not implement it today.
 
 ### Handshake size
 
-[RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) specifies the `X25519MLKEM768` sizes:
+These sizes come from [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html):
 
-| | Size |
+| `X25519MLKEM768` | Size |
 |---|---|
 | Client key share | 1,216 bytes |
 | Server key share | 1,120 bytes |
 | Combined shared secret | 64 bytes |
 
-The total `ClientHello` size also depends on SNI, ALPN, other key shares, and extensions. A
-`ClientHello` that grows by about 1.2 KB often spans more than one packet, and some middleboxes
-handle that poorly. Watch handshake failure metrics when you enable PQC on external paths.
+The total `ClientHello` size also depends on SNI, ALPN, and other extensions, and whether it spans
+packets depends on the network path.
 
-### Why P-384 is last: key shares and HelloRetryRequests
+### CNSA presets in detail
 
-A TLS 1.3 client sends key shares for the groups it predicts the server will pick. By default,
-BoringSSL sends one key share for the first group in the list, plus one for the first group of
-the other kind: post-quantum versus classical
-([`extensions.cc`](https://github.com/google/boringssl/blob/0.20260929.0/ssl/extensions.cc#L2441-L2462)).
-The order of the list therefore determines the cost:
+[`TlsParameters.compliance_policies`](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/api/envoy/extensions/transport_sockets/tls/v3/common.proto#L48-L97)
+(1.39+) applies BoringSSL presets. A preset is applied last and overrides other TLS parameters.
 
-| Client group order | Initial key shares |
+* **`CNSA1_202603`** (transitional) allows TLS 1.2 or 1.3. Key agreement uses `MLKEM1024` or
+  `P-384`, preferring `MLKEM1024`. Handshake signatures use ECDSA P-384/SHA-384 or RSA/SHA-384.
+  In BoringSSL `0.20260929.0`, its TLS 1.2 cipher list also includes
+  `TLS_RSA_WITH_AES_256_GCM_SHA384`
+  ([source](https://github.com/google/boringssl/blob/0.20260929.0/ssl/ssl_lib.cc#L3832-L3871)).
+  This suite has no forward secrecy
+  ([RFC 9325 §4.1](https://www.rfc-editor.org/rfc/rfc9325.html#section-4.1)), and Envoy's API
+  comment does not mention it.
+* **`CNSA2_202603`** (strict) allows TLS 1.3 only, with AES-256-GCM and pure `MLKEM1024`.
+  Handshake signatures are still classical, whereas the
+  [CNSA 2.0 TLS profile draft](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/07/)
+  (§8) requires ML-DSA-87. It is therefore a key-exchange preset, not a full CNSA 2.0 profile.
+* **On HTTP/3**, Envoy 1.41 listeners apply a preset's groups but not its signature restrictions.
+
+### HTTP/3 (QUIC) parity
+
+HTTP/3 listeners used to ignore `ecdh_curves` and `compliance_policies`.
+[#49859](https://github.com/envoyproxy/envoy/pull/49859) fixes that on `main`, but some settings
+still apply only to TCP TLS:
+
+| Feature | TCP TLS | HTTP/3 listener |
+|---|---|---|
+| `ecdh_curves`, and the groups from `compliance_policies` | ✅ | ✅ (1.41) |
+| `signature_algorithms` | ✅ | ❌ ([API](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/api/envoy/extensions/transport_sockets/tls/v3/common.proto#L215-L223)) |
+| Policy signature restrictions | ✅ | ❌ |
+| Per-certificate `tls_params` | ✅ | ❌ ([API](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/api/envoy/extensions/transport_sockets/tls/v3/common.proto#L346-L347)) |
+| `ssl.curves.*`, `ssl.hello_retry_requests.*`, `ssl.sigalgs.*` ([#49856](https://github.com/envoyproxy/envoy/pull/49856)) | ✅ | ✅ (1.41) |
+| `ssl.local_sigalgs.*` | ✅ | ❌ ([source](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/source/common/tls/context_impl.cc#L604-L615)) |
+| `ssl.certificate.<name>.selected` ([#49857](https://github.com/envoyproxy/envoy/pull/49857)) | ✅ | ✅ (1.41) |
+
+### Reading the metrics correctly
+
+The following definitions come from the
+[TLS statistics docs](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/docs/root/_include/ssl_stats.rst#L18-L26):
+
+| Statistic | What it counts |
 |---|---|
-| `X25519MLKEM768:X25519:P-256:P-384` (default) | `X25519MLKEM768` + `X25519` |
-| `X25519MLKEM768:P-384:X25519:P-256` | `X25519MLKEM768` + `P-384` |
+| `ssl.curves.<group>` | Successful handshakes that used `<group>` |
+| `ssl.hello_retry_requests.<group>` | Successful TLS 1.3 handshakes on `<group>` that needed a retry ([#49901](https://github.com/envoyproxy/envoy/pull/49901)) |
+| `ssl.sigalgs.<alg>` | Signature algorithm used by the peer |
+| `ssl.local_sigalgs.<alg>` | Signature algorithm used by Envoy (TCP TLS only; resumed sessions not counted) ([#49642](https://github.com/envoyproxy/envoy/pull/49642)) |
+| `ssl.certificate.<name>.selected` | Times each certificate was selected, including resumptions and handshakes that fail afterwards ([#49855](https://github.com/envoyproxy/envoy/pull/49855)) |
 
-Moving P-384 to second place costs extra CPU on every full upstream handshake. Servers that prefer
-X25519 respond with a HelloRetryRequest, which adds a round trip. On listeners, Envoy uses server
-preference, so classical clients that list P-384 but send only an X25519 or P-256 key share would
-also get a HelloRetryRequest. Greg Greenway
-[analyzes these trade-offs](https://github.com/envoyproxy/envoy/pull/49887#issuecomment-7465351725)
-(CPU, retries, and pure `MLKEM1024` on upstreams) in the discussion on #49887. RFC 10024 also defines a
-P-384 hybrid group, `SecP384r1MLKEM1024`, but BoringSSL does not implement it today, so "P-384
-plus ML-KEM" is not available as a single group in Envoy.
+Three pitfalls:
 
-Appending P-384 *last* keeps today's handshakes unchanged and adds compatibility with P-384-only
-peers. Operators who want Istio's stricter list should measure `ssl.curves.*` and
-`ssl.hello_retry_requests.*` first.
+* **Handshakes are not traffic.** HTTP/2 and HTTP/3 send many requests over one connection.
+* **Not every retry is a mismatch.** As a client, Envoy also counts a retry in which the server only
+  asked for a cookie. Builds that use OpenSSL instead of BoringSSL do not count retries at all.
+* **The group used is not the peer's capability.** A connection on `X25519` might come from a
+  client that supports ML-KEM, depending on both sides' preference lists.
 
 ---
 
 ## Beyond Key Exchange
 
-### Post-quantum certificates (ML-DSA)
+### Post-quantum certificates
 
-BoringSSL can sign TLS handshakes with ML-DSA; ML-DSA-44/65/87 lead its *default signing* list. It
-does not *accept* ML-DSA signatures by default, though: its default verification list is classical
-only
-([`extensions.cc`](https://github.com/google/boringssl/blob/0.20260929.0/ssl/extensions.cc#L284-L338)).
-Having the primitives is therefore not the same as being able to authenticate. Peers must opt in,
-and servers must pick the right certificate for each client.
-[RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html) defines ML-DSA in X.509. Work in Envoy:
+BoringSSL can already *sign* with ML-DSA, but it does not *accept* ML-DSA signatures by default
+([source](https://github.com/google/boringssl/blob/0.20260929.0/ssl/extensions.cc#L284-L338)).
+Clients must opt in, and servers must pick the right certificate for each client: ML-DSA for
+clients that support it, classical for everyone else.
+[RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html) defines ML-DSA in X.509 certificates. The
+Envoy work is tracked here:
 
-* [#49878](https://github.com/envoyproxy/envoy/pull/49878) (merged December 11) adds key-type and
-  key-size certificate preference for TCP and QUIC listeners, behind
-  `envoy.reloadable_features.tls_certificate_key_preference` (default `false`). A server name can
-  then hold one certificate per key type and size, for example ECDSA P-384 next to RSA or P-256.
+* [#49878](https://github.com/envoyproxy/envoy/pull/49878) (merged December 11, off by default)
+  selects certificates by key type and size, on both TCP and HTTP/3 listeners.
 * [#49864](https://github.com/envoyproxy/envoy/pull/49864) (draft) prefers ML-DSA certificates for
   clients that support them.
-* [#49895](https://github.com/envoyproxy/envoy/issues/49895) tracks the overall plan: selecting
-  certificates by key type and size, with ML-DSA and QUIC support.
+* [#49895](https://github.com/envoyproxy/envoy/issues/49895) tracks the overall plan, including
+  ML-DSA and HTTP/3 support.
 
-### Post-quantum JWT verification
+### Post-quantum tokens
 
 [#49838](https://github.com/envoyproxy/envoy/issues/49838) and
-[#49839](https://github.com/envoyproxy/envoy/pull/49839) (open, out of draft) add ML-DSA JWS
-verification to `jwt_authn`, using [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) `AKP`
-JWKS keys. One practical consequence is token size:
+[#49839](https://github.com/envoyproxy/envoy/pull/49839) (open) add ML-DSA verification to
+`jwt_authn`, using [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) keys. ML-DSA signatures
+are large:
 
-| Algorithm | Raw signature ([`mldsa.h`](https://github.com/google/boringssl/blob/0.20260929.0/include/openssl/mldsa.h#L72-L74)) | Base64url |
+| Algorithm | Signature ([`mldsa.h`](https://github.com/google/boringssl/blob/0.20260929.0/include/openssl/mldsa.h#L72-L74)) | In a JWT (base64url) |
 |---|---|---|
 | ML-DSA-44 | 2,420 B | 3,227 B |
 | ML-DSA-65 | 3,309 B | 4,412 B |
 | ML-DSA-87 | 4,627 B | 6,170 B |
 
-When the JWT cache is enabled, its default per-token limit is
-[4,096 bytes](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/api/envoy/extensions/filters/http/jwt_authn/v3/config.proto#L442-L450).
-Larger tokens are
-[not cached](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/source/extensions/filters/http/jwt_authn/jwt_cache.cc#L59-L67).
-The signature of an ML-DSA-65 or ML-DSA-87 token alone exceeds that limit, so these tokens are
-verified on every request. Verification still succeeds, but operators should raise
-`jwt_max_token_size` deliberately, and benchmarking this path is good follow-up work.
+Envoy's JWT cache skips tokens larger than
+[4,096 bytes by default](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/api/envoy/extensions/filters/http/jwt_authn/v3/config.proto#L442-L450)
+([source](https://github.com/envoyproxy/envoy/blob/2f1e7404f6c0c20172f0cc634a65daa55fa3b104/source/extensions/filters/http/jwt_authn/jwt_cache.cc#L59-L67)).
+The signature of an ML-DSA-65 or ML-DSA-87 token alone exceeds that limit. Such tokens still
+verify correctly, but they are verified again on every request unless you raise
+`jwt_max_token_size`.
 
-### QUIC parity follow-ups
+### Remaining HTTP/3 work
 
-[#25418](https://github.com/envoyproxy/envoy/issues/25418) tracks the remaining QUIC work:
+[#25418](https://github.com/envoyproxy/envoy/issues/25418) tracks the remaining HTTP/3 work:
 
 * `signature_algorithms`
-* Policy server signature restrictions
+* Policy signature restrictions
 * Per-certificate `tls_params`
 * `ssl.local_sigalgs`
-* `TlsParameters` parity for upstream QUIC
+* Upstream HTTP/3 parity
 
 ---
 
@@ -379,21 +453,19 @@ verified on every request. Verification still succeeds, but operators should rai
 
 | State | Work |
 |---|---|
-| **Merged** | Hybrid default groups (1.40); P-384 default ([#49887](https://github.com/envoyproxy/envoy/pull/49887)); upstream TLS 1.3 default; QUIC `ecdh_curves`/policies ([#49859](https://github.com/envoyproxy/envoy/pull/49859)); QUIC TLS stats ([#49856](https://github.com/envoyproxy/envoy/pull/49856)); HelloRetryRequest, local sigalg, and certificate-selection stats ([#49901](https://github.com/envoyproxy/envoy/pull/49901), [#49642](https://github.com/envoyproxy/envoy/pull/49642), [#49855](https://github.com/envoyproxy/envoy/pull/49855), [#49857](https://github.com/envoyproxy/envoy/pull/49857)); key-type certificate preference ([#49878](https://github.com/envoyproxy/envoy/pull/49878), off by default) |
+| **Done** | Hybrid default groups (1.40); P-384 fallback ([#49887](https://github.com/envoyproxy/envoy/pull/49887)); upstream TLS 1.3 default; HTTP/3 groups and policies ([#49859](https://github.com/envoyproxy/envoy/pull/49859)); HTTP/3 TLS metrics ([#49856](https://github.com/envoyproxy/envoy/pull/49856)); retry, signature, and certificate metrics ([#49901](https://github.com/envoyproxy/envoy/pull/49901), [#49642](https://github.com/envoyproxy/envoy/pull/49642), [#49855](https://github.com/envoyproxy/envoy/pull/49855), [#49857](https://github.com/envoyproxy/envoy/pull/49857)); key-type certificate preference ([#49878](https://github.com/envoyproxy/envoy/pull/49878), off by default); JWT algorithm allowlist ([#48830](https://github.com/envoyproxy/envoy/pull/48830)); stable SPIFFE validator ([#48986](https://github.com/envoyproxy/envoy/pull/48986)) |
 | **In progress** | ML-DSA JWT verification ([#49839](https://github.com/envoyproxy/envoy/pull/49839)); ML-DSA certificate preference ([#49864](https://github.com/envoyproxy/envoy/pull/49864)) |
-| **Under discussion** | Stricter default groups and pure `MLKEM1024` upstream (#49887 discussion); certificate selection roadmap ([#49895](https://github.com/envoyproxy/envoy/issues/49895)); full QUIC TLS parity ([#25418](https://github.com/envoyproxy/envoy/issues/25418)) |
+| **Under discussion** | Stricter default groups and pure `MLKEM1024` upstream (#49887 discussion); certificate selection roadmap ([#49895](https://github.com/envoyproxy/envoy/issues/49895)); full HTTP/3 TLS parity ([#25418](https://github.com/envoyproxy/envoy/issues/25418)) |
 
 ---
 
 ## Get Involved
 
-Post-quantum migration is an ecosystem-wide effort that balances cryptographic strength, handshake
-latency, and compatibility. We would love to hear from operators and downstream projects:
-
-* Share `ssl.curves.*` and `ssl.hello_retry_requests.*` data, plus middlebox experiences, on GitHub.
-* Join the design discussions in [#49895](https://github.com/envoyproxy/envoy/issues/49895)
-  (certificates), [#49838](https://github.com/envoyproxy/envoy/issues/49838) (JWT), and
-  [#25418](https://github.com/envoyproxy/envoy/issues/25418) (QUIC).
+* Share your `ssl.curves.*` and `ssl.hello_retry_requests.*` numbers, as well as any middlebox
+  stories, on GitHub.
+* Join the discussions in [#49895](https://github.com/envoyproxy/envoy/issues/49895)
+  (certificates), [#49838](https://github.com/envoyproxy/envoy/issues/49838) (tokens), and
+  [#25418](https://github.com/envoyproxy/envoy/issues/25418) (HTTP/3).
 * Find us in the `#envoy` channels on CNCF Slack or at community meetings.
 
 ---
