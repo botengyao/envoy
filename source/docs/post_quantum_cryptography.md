@@ -24,8 +24,6 @@ recommend you do next.
   makes TLS 1.3 the upstream default.
 * **Measure every hop.** A gateway can be post-quantum on the browser side and classical on the
   backend side. Two access log fields show you which is which.
-* **Keep Envoy's default settings** unless you have a policy reason not to. The defaults balance
-  security, speed, and compatibility.
 * **Post-quantum certificates and tokens (ML-DSA) are next.** That work is in progress in the
   community.
 
