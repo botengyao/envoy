@@ -6,12 +6,9 @@
 In December 2026 the NSA issued an advisory urging an
 [immediate transition to post-quantum cryptography (PQC)](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
 The advisory is aimed primarily at National Security Systems, but the whole industry has taken it
-as a signal to move faster. In its [PQC update](https://istio.io/latest/blog/2026/pqc-update/), the
-Istio project summarizes the guidance as follows:
-
-* 256-bit elliptic curves (P-256, X25519, Ed25519) should be treated as weakened.
-* RSA-3072 and P-384 are acceptable as an interim step.
-* The post-quantum algorithms ML-KEM and ML-DSA are the target.
+as a signal to move faster. The Istio community has also published a
+[PQC update](https://istio.io/latest/blog/2026/pqc-update/) for service mesh users, which is a
+useful companion reference.
 
 Envoy handles TLS for edge proxies, API gateways, and service meshes such as Istio and Envoy
 Gateway, so a change in Envoy can protect a whole fleet without touching application code. This
@@ -227,8 +224,9 @@ layered_runtime:
 
 ### 6. Tighten only after you have data
 
-Removing the weakened classical groups (X25519, P-256) is the next step after "post-quantum when
-possible". Istio recommends `[X25519MLKEM768, P-384]` for gateways that want to do this. Before you
+Removing the 256-bit classical groups (X25519, P-256) is the next step after "post-quantum when
+possible". The [Istio PQC update](https://istio.io/latest/blog/2026/pqc-update/) suggests
+`[X25519MLKEM768, P-384]` for gateways that want to do this. Before you
 follow suit in Envoy, keep in mind:
 
 * Clients that support neither ML-KEM nor P-384 can no longer connect at all.
@@ -258,7 +256,7 @@ CNSA-style algorithms. These presets are useful for closed, regulated environmen
 
 Post-quantum certificates are not ready for production in Envoy yet. In the meantime:
 
-* Follow the interim guidance: move to **ECDSA P-384 or RSA-3072+** certificates where your
+* As an interim step, move to **ECDSA P-384 or RSA-3072+** certificates where your
   clients support them.
 * Give certificates names with `TlsCertificate.name` (1.41) and watch
   `ssl.certificate.<name>.selected` to see which certificate clients actually receive.
