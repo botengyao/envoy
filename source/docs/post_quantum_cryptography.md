@@ -350,19 +350,50 @@ X.509), and servers need to hand each client a certificate it can verify.
 Until then, the practical step is to move to **ECDSA P-384 or RSA-3072+** certificates where your
 clients support them. Envoy 1.40 already supports P-384 and P-521 certificates on HTTP/3 as well.
 
-### Smarter certificate selection
+### Certificate agility: the algorithm is not enough
 
 Serving ML-DSA certificates to clients that support them, while falling back to classical
-certificates for everyone else, requires Envoy to select certificates by key type. The work is well
-underway:
+certificates for everyone else, sounds like a matter of picking certificates by key type. But as
+[David Benjamin pointed out](https://github.com/envoyproxy/envoy/issues/49895#issuecomment-7631945900),
+*supporting ML-DSA is not the same as trusting this ML-DSA CA*. When post-quantum Web PKI CAs start
+issuing certificates, a server that selects purely by algorithm would hand new chains to clients
+that can verify ML-DSA but do not yet trust the new root, and break them.
 
-* [#49878](https://github.com/envoyproxy/envoy/pull/49878), merged December 11, selects certificates
-  by key type and size on TCP and HTTP/3 listeners. It sits behind
-  `envoy.reloadable_features.tls_certificate_key_preference`, which is off by default.
-* [#49864](https://github.com/envoyproxy/envoy/pull/49864) (draft) prefers ML-DSA certificates for
-  clients that support them.
-* [#49895](https://github.com/envoyproxy/envoy/issues/49895) lays out the full plan, including
-  HTTP/3 support.
+What is needed is **trust anchor negotiation**. With
+[Trust Anchor IDs](https://datatracker.ietf.org/doc/draft-ietf-tls-trust-anchor-ids/), a client
+tells the server which CAs it trusts using short identifiers, and the server picks a chain the
+client can actually validate.
+[Merkle Tree Certificates](https://datatracker.ietf.org/doc/draft-ietf-plants-merkle-tree-certs/),
+which keep post-quantum authentication compact, rely on the same kind of negotiation. The TLS
+working group's
+[certificate agility guide](https://github.com/tlswg/tls-trust-anchor-ids/blob/main/certificate-agility.md)
+explains how the pieces fit together.
+
+BoringSSL already implements the server side through its
+[`SSL_CREDENTIAL`](https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#Credentials)
+API. An application configures an ordered list of credentials, each with its chain, key, OCSP
+response, and optional trust anchor ID. BoringSSL then picks the first one that is usable under the
+TLS protocol rules and the client's advertised trust anchors.
+
+The community is working on two tracks:
+
+* **Near term: more flexible selection in Envoy**
+  ([#49895](https://github.com/envoyproxy/envoy/issues/49895)).
+  [#49878](https://github.com/envoyproxy/envoy/pull/49878), merged December 11, selects
+  certificates by key type and size, so that, for example, a P-384 certificate can sit next to a
+  P-256 one for the same name. It is behind
+  `envoy.reloadable_features.tls_certificate_key_preference`, off by default. Follow-ups let HTTP/3
+  listeners make the same choices from the ClientHello and make the preference order configurable.
+  [#49864](https://github.com/envoyproxy/envoy/pull/49864) (draft) adds an ML-DSA preference.
+* **Long term: adopting `SSL_CREDENTIAL`**
+  ([#32793](https://github.com/envoyproxy/envoy/issues/32793)). This lets BoringSSL own the protocol
+  rules and brings trust anchor negotiation and Merkle Tree Certificate support. The main open
+  design question is Envoy's per-certificate `tls_params`. Envoy applies them right after it
+  selects a certificate, before the TLS version is negotiated. A credential is chosen later in the
+  handshake and cannot carry those parameters today. A community design doc is in progress.
+
+In short, the first track helps with the classical P-384 and RSA-3072 transition happening now,
+and the second is what will let Envoy complete the post-quantum transition for authentication.
 
 ### Post-quantum JWTs
 
@@ -408,13 +439,19 @@ Here is where things stand:
 **In progress.**
 
 * ML-DSA JWT verification ([#49839](https://github.com/envoyproxy/envoy/pull/49839))
-* ML-DSA certificate preference ([#49864](https://github.com/envoyproxy/envoy/pull/49864))
+* ClientHello-based certificate selection for HTTP/3, and a configurable preference order
+  ([#49895](https://github.com/envoyproxy/envoy/issues/49895))
+* ML-DSA certificate preference ([#49864](https://github.com/envoyproxy/envoy/pull/49864), draft)
+* A design for adopting BoringSSL's `SSL_CREDENTIAL` API
+  ([#32793](https://github.com/envoyproxy/envoy/issues/32793))
 
 **Under discussion.**
 
+* Trust anchor negotiation and Merkle Tree Certificates, built on `SSL_CREDENTIAL`
+  ([#32793](https://github.com/envoyproxy/envoy/issues/32793))
+* How per-certificate `tls_params` fit the credentials model
 * Whether the defaults should move further, towards dropping X25519 and P-256 or offering pure
   `MLKEM1024` upstream (see the #49887 thread)
-* The certificate selection roadmap ([#49895](https://github.com/envoyproxy/envoy/issues/49895))
 * Full HTTP/3 TLS parity ([#25418](https://github.com/envoyproxy/envoy/issues/25418))
 
 ### Get involved
@@ -423,17 +460,22 @@ The right defaults depend on real-world data, and that is where you come in:
 
 * **Share your numbers.** Post your `ssl.curves.*` and `ssl.hello_retry_requests.*` data, and any
   middlebox war stories, on GitHub.
-* **Join the design discussions** in [#49895](https://github.com/envoyproxy/envoy/issues/49895)
-  (certificates), [#49838](https://github.com/envoyproxy/envoy/issues/49838) (JWT), and
-  [#25418](https://github.com/envoyproxy/envoy/issues/25418) (HTTP/3).
+* **Join the design discussions** on certificate agility in
+  [#32793](https://github.com/envoyproxy/envoy/issues/32793) and
+  [#49895](https://github.com/envoyproxy/envoy/issues/49895), JWT in
+  [#49838](https://github.com/envoyproxy/envoy/issues/49838), and HTTP/3 in
+  [#25418](https://github.com/envoyproxy/envoy/issues/25418). If you use per-certificate
+  `tls_params`, especially with different values for certificates that serve the same server name,
+  please tell us in #32793.
 * **Come say hi** in the `#envoy` channels on CNCF Slack or at a community meeting.
 
 ### Thank you
 
 None of this happens without the people who wrote, reviewed, and tested the changes. A special
 thanks to @ggreenway, @Timer, @basundhara-c, @wdauchy, @Amila-Rukshan, @meierfra-ergon,
-@kanurag94, and @brightsparc for the work described in this post, and to everyone who reviewed it
-and reported issues along the way.
+@kanurag94, and @brightsparc for the work described in this post, to @davidben and @jmcrawford45
+for pushing the certificate agility design forward, and to everyone who reviewed and reported
+issues along the way.
 
 ---
 
@@ -448,4 +490,7 @@ and reported issues along the way.
 * [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html): Hybrid ECDHE-MLKEM key agreement for TLS 1.3
 * [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html): ML-DSA for JOSE and COSE
 * [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html): ML-DSA in Internet X.509 certificates
+* [draft-ietf-tls-trust-anchor-ids](https://datatracker.ietf.org/doc/draft-ietf-tls-trust-anchor-ids/): TLS Trust Anchor Identifiers
+* [draft-ietf-plants-merkle-tree-certs](https://datatracker.ietf.org/doc/draft-ietf-plants-merkle-tree-certs/): Merkle Tree Certificates
+* [Certificate agility guide](https://github.com/tlswg/tls-trust-anchor-ids/blob/main/certificate-agility.md) (TLS working group)
 * [draft-becker-cnsa2-tls-profile-07](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/07/): CNSA 2.0 TLS profile
