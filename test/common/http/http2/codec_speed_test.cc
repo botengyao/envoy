@@ -210,7 +210,7 @@ private:
     if (wire.length() == 0) {
       return;
     }
-    // A socket read hands the codec 16 KiB slices that do not line up with the sender's slices.
+    // Copy as a socket would, so that the receiver does not reuse the sender's slices.
     Buffer::OwnedImpl input;
     const uint64_t length = wire.length();
     auto reservation = input.reserveSingleSlice(length);
