@@ -95,6 +95,7 @@ exports_files([
     "deps.yaml",
     "gazelle.patch",
     "googleapis.patch",
+    "quiche_oghttp2_cpu.patch",
     "rules_go.patch",
     "exported_symbols.txt",
     "exported_symbols_apple.txt",
