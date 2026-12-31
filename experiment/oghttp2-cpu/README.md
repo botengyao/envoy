@@ -80,7 +80,7 @@ Checked with `e2e -verify`, which speaks raw HTTP/2 frames, on the original and 
 | [#40821](https://github.com/envoyproxy/envoy/issues/40821) trailers lost at 65535 bytes | seven body sizes around one and two windows | pass |
 | [#40085](https://github.com/envoyproxy/envoy/issues/40085) connection window leak after reset | 30 resets, each followed by more DATA, on a 64 KB window | pass |
 | [#48807](https://github.com/envoyproxy/envoy/issues/48807) pseudo-header after a regular header | seven malformed header lists, including the connection-specific names whose check changed | pass |
-| [istio#57154](https://github.com/istio/istio/issues/57154) streams stop | mixed load, slow readers and about 25,000 cancelled downloads on 64 KB windows; every other request completes | pass |
+| [istio#57154](https://github.com/istio/istio/issues/57154) streams stop | mixed load, slow readers and about 25,000 cancelled downloads on 64 KB windows; every other request completes | not reproduced, on either build |
 | [#47987](https://github.com/envoyproxy/envoy/pull/47987) WINDOW_UPDATE flood | `http2_flood_integration_test` | pass |
 | [#48808](https://github.com/envoyproxy/envoy/issues/48808) duplicate pseudo-headers in UHV builds | not checked: needs a UHV build, and the receive path it concerns is unchanged | open upstream |
 
@@ -162,8 +162,8 @@ the others is inferred from profiles, not measured.
 
 ## Open question
 
-Does the gain hold on Linux x86-64 with Google tcmalloc, the setup in which #40070 was reported? `e2e/` runs on Linux; the same
-command settles it. ASAN, MSAN and TSAN runs are also missing.
+Does the gain hold on Linux x86-64 with Google tcmalloc, the setup in which #40070 was reported? `e2e/` compiles
+for Linux but has not been run there; the same commands would settle it. ASAN, MSAN and TSAN runs are also missing.
 
 ## Reproduce
 
