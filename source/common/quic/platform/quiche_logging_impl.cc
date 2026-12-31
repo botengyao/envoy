@@ -15,36 +15,10 @@ namespace quiche {
 
 namespace {
 
-// Helper class that allows getting and setting QUICHE log verbosity threshold.
-class QuicheLogVerbosityManager {
-public:
-  // Gets QUICHE log verbosity threshold.
-  static int getThreshold() {
-    return getSingleton()->verbosity_threshold_.load(std::memory_order_relaxed);
-  }
-
-  // Sets QUICHE log verbosity threshold.
-  static void setThreshold(int new_verbosity) {
-    getSingleton()->verbosity_threshold_.store(new_verbosity, std::memory_order_relaxed);
-  }
-
-private:
-  static QuicheLogVerbosityManager* getSingleton() {
-    static QuicheLogVerbosityManager manager = QuicheLogVerbosityManager();
-    return &manager;
-  }
-
-  explicit QuicheLogVerbosityManager() {
-    int verbosity = 0;
-    const char* verbosity_str = std::getenv("ENVOY_QUICHE_VERBOSITY");
-    if (verbosity_str != nullptr) {
-      verbosity = atoi(verbosity_str);
-    }
-    verbosity_threshold_.store(verbosity, std::memory_order_relaxed);
-  }
-
-  std::atomic<int> verbosity_threshold_;
-};
+int verbosityFromEnvironment() {
+  const char* verbosity = std::getenv("ENVOY_QUICHE_VERBOSITY");
+  return verbosity != nullptr ? atoi(verbosity) : 0;
+}
 
 std::atomic<bool> g_dfatal_exit_disabled;
 
@@ -55,10 +29,21 @@ std::atomic<QuicheLogSink*> q_quiche_log_sink;
 absl::Mutex q_quiche_log_sink_mutex;
 } // namespace
 
-int getVerbosityLogThreshold() { return QuicheLogVerbosityManager::getThreshold(); }
+int getVerbosityLogThreshold() {
+  int threshold = verbosity_log_threshold.load(std::memory_order_relaxed);
+  if (threshold == std::numeric_limits<int>::max()) {
+    const int initial = verbosityFromEnvironment();
+    // A concurrent setVerbosityLogThreshold() wins over the environment.
+    if (verbosity_log_threshold.compare_exchange_strong(threshold, initial,
+                                                        std::memory_order_relaxed)) {
+      threshold = initial;
+    }
+  }
+  return threshold;
+}
 
 void setVerbosityLogThreshold(int new_verbosity) {
-  QuicheLogVerbosityManager::setThreshold(new_verbosity);
+  verbosity_log_threshold.store(new_verbosity, std::memory_order_relaxed);
 }
 
 QuicheLogEmitter::QuicheLogEmitter(QuicheLogLevel level, const char* file_name, int line,
