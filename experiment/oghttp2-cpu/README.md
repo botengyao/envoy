@@ -5,7 +5,7 @@ Base: `upstream/main` abdde6a550, QUICHE 0.0.0-261223-27c170c. Branch `oghttp2-c
 
 ## Verdict
 
-Patched oghttp2 uses less CPU than nghttp2 in 9 of 10 end-to-end scenarios and 13 of 14 codec patterns. The others are ties:
+Patched oghttp2 uses less CPU than nghttp2 in 9 of 10 end-to-end scenarios and 13 of 14 codec patterns. The other two are inconclusive or tied:
 client streaming end to end, where Envoy was not fully busy, and requests with almost no headers in the codec benchmark.
 The original oghttp2 was up to 11% more expensive end to end and up to 35% in the codec.
 
@@ -89,13 +89,22 @@ The checks can fail: with the runtime guards of the two fixes off, #40821 and #4
 
 ### #40070
 
-- The analysis in the last technical comment is right: the hash map built for every header list was the largest single cost.
+- The analysis in the last technical comment is right: the hash map built for every header list was the largest avoidable cost.
   This patch removes it.
 - The regression in that thread is larger than what current `main` shows here. On its own traffic pattern original oghttp2 costs
   +1.6% CPU, not 15%. The gap on other patterns is up to 11% end to end. Its setup was Xeon and Linux, so this is not a refutation.
 - Latency at a fixed rate, patched and original oghttp2 against nghttp2 (9 paired runs of 2 s):
 
-LATENCY
+| rate | percentile | nghttp2 | original oghttp2 | patched oghttp2 |
+|---|---|---|---|---|
+| 1000/s | p50 | 597 us | +0.5% [-1.3, +1.5] | **-1.5% [-3.9, -1.0]** |
+| 1000/s | p90 | 684 us | +0.1% [-1.6, +0.7] | **-3.4% [-4.6, -2.4]** |
+| 4000/s | p50 | 174 us | +1.1% [+0.6, +1.2] | +0.0% [-0.6, +0.6] |
+| 4000/s | p90 | 190 us | +0.5% [+0.0, +1.6] | -0.5% [-1.0, +0.5] |
+| 8000/s | p50 | 202 us | +2.1% [+1.0, +3.0] | **-3.5% [-9.5, -1.9]** |
+| 8000/s | p90 | 237 us | +0.9% [-0.8, +2.5] | **-2.1% [-3.4, -1.3]** |
+
+All arms are slower at 1000/s because idle threads have to wake up.
 
 ## What worked
 
@@ -130,11 +139,11 @@ the others is inferred from profiles, not measured.
 | HPACK bytes identical to the original encoder | exact | pass on 18.6 MB of random blocks and 2 million table operations |
 | HEADERS and CONTINUATION bytes identical | exact | pass around 16 KB, 32 KB, 70 KB and 200 KB |
 | Unit, integration and QUICHE adapter tests | exact | 33 of 33 targets on the final version, with debug assertions |
-| Fuzz corpora | exact | FUZZ |
+| Fuzz corpora | exact | 44 seeds pass on the final version, through a plain test binary because fuzz targets are stubs on macOS |
 | Memory per connection | bounded by the HPACK table setting | about 3.6 KB instead of 1.2 KB with 50 live entries, at most 7 KB with the default table; calculated, not measured |
 
 - `MultiplexedUpstreamIntegrationTest.NoInitialStreams` crashes on macOS on clean `upstream/main` as well, with both libraries. The
-  other tests of that target passed on the version before the path check was changed.
+  other tests of that target pass.
 - One intended wire difference: duplicate names that are not adjacent keep their position instead of moving next to the first one,
   as nghttp2 does. The order of values within a name is unchanged.
 
