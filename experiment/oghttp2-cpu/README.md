@@ -172,5 +172,5 @@ bazel build -c opt --define tcmalloc=gperftools //test/common/http/http2:codec_s
 ```
 
 `compare.py` compares copies of that binary, and `e2e/` compares Envoy binaries: CPU by default, `-latency 1000,4000` for fixed
-rates, `-verify` for the issues. Raw data is in `results/`. The experiment log is `.hone/log.md` in the worktree and is not
+rates, `-verify` for the issues. Raw data is in `results/`. `report.py` builds `report.html` from this file and `results/`. The experiment log is `.hone/log.md` in the worktree and is not
 committed.

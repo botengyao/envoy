@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>oghttp2 CPU versus nghttp2</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --surface: #ffffff; --ink: #191919; --muted: #666666; --grid: #e7e7e7; --axis: #8a8a8a;
+  --code: #f4f4f4; --hover: #f6f8fb; --link: #1b64be; --new: #257de0; --old: #f47230;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --grid: #303030; --axis: #7a7a7a;
+    --code: #262626; --hover: #222428; --link: #6aabf1; --new: #338ced; --old: #e76624;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--surface); color: var(--ink);
+  font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 860px; margin: 0 auto; padding: 48px 20px 96px; }
+h1 { font-size: 32px; line-height: 1.2; margin: 0 0 16px; text-wrap: balance; }
+h2 { font-size: 23px; line-height: 1.3; margin: 56px 0 12px; }
+h3 { font-size: 18px; margin: 36px 0 8px; }
+p, ul { max-width: 72ch; }
+li { margin: 6px 0; }
+a { color: var(--link); }
+nav { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 0 24px; font-size: 14px; }
+nav a { text-decoration: none; padding: 4px 0; }
+nav a:hover { text-decoration: underline; }
+code { font: 0.875em ui-monospace, Menlo, monospace; background: var(--code); padding: 1px 4px;
+  border-radius: 3px; overflow-wrap: anywhere; }
+pre { background: var(--code); padding: 12px 14px; border-radius: 6px; overflow-x: auto; }
+pre code { padding: 0; background: none; overflow-wrap: normal; }
+.scroll { overflow-x: auto; margin: 16px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; line-height: 1.45;
+  font-variant-numeric: tabular-nums; }
+th, td { text-align: left; vertical-align: top; padding: 8px 14px 8px 0;
+  border-bottom: 1px solid var(--grid); min-width: 90px; }
+th { color: var(--muted); font-weight: 600; }
+details table { white-space: nowrap; }
+summary { cursor: pointer; font-size: 14px; color: var(--link); padding: 6px 0; }
+
+figure { margin: 24px 0 8px; }
+figcaption strong { display: block; }
+figcaption span { display: block; color: var(--muted); font-size: 14px; max-width: 72ch; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 12px 0 6px; font-size: 14px;
+  color: var(--muted); }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 7px; }
+.row { display: grid; grid-template-columns: 168px 1fr 64px; align-items: center; height: 34px;
+  font-size: 14px; }
+.row:not(.axis):hover, .row:focus-visible { background: var(--hover); }
+.row:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+.name { overflow-wrap: anywhere; line-height: 1.2; padding-right: 8px; }
+.value { text-align: right; font-variant-numeric: tabular-nums; }
+.plot { position: relative; height: 100%; }
+.plot i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--grid); }
+.plot i.zero { background: var(--axis); }
+.plot b { position: absolute; }
+.bar { height: 2px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; margin-left: -4px; }
+.old { background: var(--old); }
+.new { background: var(--new); }
+.bar.old { top: 10px; } .dot.old { top: 7px; }
+.bar.new { top: 22px; } .dot.new { top: 19px; }
+.axis { height: 24px; color: var(--muted); font-size: 13px; }
+.axis .plot span { position: absolute; top: 4px; transform: translateX(-50%); white-space: nowrap; }
+@media (max-width: 560px) {
+  main { padding-top: 28px; }
+  h1 { font-size: 26px; }
+  .row { grid-template-columns: 112px 1fr 56px; font-size: 13px; }
+}
+#tip { position: fixed; z-index: 2; pointer-events: none; background: var(--surface);
+  border: 1px solid var(--axis); border-radius: 6px; padding: 8px 12px; font-size: 13px;
+  line-height: 1.5; max-width: calc(100vw - 16px); }
+#tip[hidden] { display: none; }
+#tip b { display: inline-block; width: 12px; height: 2px; margin: 0 7px 4px 0; }
+#tip span { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+<h1 id="oghttp2-cpu-versus-nghttp2-report">oghttp2 CPU versus nghttp2: report</h1><nav><a href="#verdict">Verdict</a><a href="#traffic-patterns">Traffic patterns</a><a href="#related-issues">Related issues</a><a href="#what-worked">What worked</a><a href="#what-failed-or-was-dropped">What failed or was dropped</a><a href="#protected-behaviour">Protected behaviour</a><a href="#remaining-gap-and-improvement-areas">Remaining gap and improvement areas</a><a href="#open-question">Open question</a><a href="#reproduce">Reproduce</a></nav>
+<p>Base: <code>upstream/main</code> abdde6a550, QUICHE 0.0.0-261223-27c170c. Branch <code>oghttp2-cpu</code>, QUICHE changes in
+<code>bazel/quiche_oghttp2_cpu.patch</code>. Apple M5 Pro, macOS, <code>-c opt</code>. <strong>Nothing here was measured on Linux.</strong></p>
+<h2 id="verdict">Verdict</h2>
+<p>Patched oghttp2 uses less CPU than nghttp2 in 9 of 10 end-to-end scenarios and 13 of 14 codec patterns. The other two are inconclusive or tied:
+client streaming end to end, where Envoy was not fully busy, and requests with almost no headers in the codec benchmark.
+The original oghttp2 was up to 11% more expensive end to end and up to 35% in the codec.</p>
+<p>All changes are against the original nghttp2 path; negative is cheaper. Brackets are 95% bootstrap intervals of the median of
+11 paired repetitions. Bold marks a win, which requires the whole interval to be below zero.</p>
+<h3 id="end-to-end">End to end</h3>
+<p>One Envoy worker, HTTP/2 on both sides, 256 concurrent requests, 16 downstream connections, 8 upstream endpoints, macOS
+malloc. User plus system CPU time per request.</p>
+<figure><figcaption><strong>End to end: CPU time per request</strong><span>Change against the original nghttp2, which is the 0 line. Left is better. Lines are 95% intervals. issue_40070 shows its dedicated 31-repetition run; the 11-repetition run was inconclusive.</span></figcaption><div class="legend"><span><b class="key old"></b>Original oghttp2</span><span><b class="key new"></b>Patched oghttp2 (value shown)</span></div><div class="chart"><div class="row" tabindex="0" role="img" aria-label="many_headers: Original oghttp2 +7.5%, +6.9% to +8.2%; Patched oghttp2 −8.2%, −8.8% to −7.7%" data-tip="Original oghttp2|old|+7.5%|+6.9% to +8.2%;Patched oghttp2|new|−8.2%|−8.8% to −7.7%"><span class="name">many_headers</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:78.75%;width:5.42%"></b><b class="dot old" style="left:81.25%"></b><b class="bar new" style="left:13.33%;width:4.58%"></b><b class="dot new" style="left:15.83%"></b></span><span class="value">−8.2%</span></div><div class="row" tabindex="0" role="img" aria-label="headers: Original oghttp2 +9.4%, +7.5% to +10.3%; Patched oghttp2 −8.0%, −8.3% to −6.3%" data-tip="Original oghttp2|old|+9.4%|+7.5% to +10.3%;Patched oghttp2|new|−8.0%|−8.3% to −6.3%"><span class="name">headers</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:81.25%;width:11.67%"></b><b class="dot old" style="left:89.17%"></b><b class="bar new" style="left:15.42%;width:8.33%"></b><b class="dot new" style="left:16.67%"></b></span><span class="value">−8.0%</span></div><div class="row" tabindex="0" role="img" aria-label="unary: Original oghttp2 +7.1%, +6.1% to +7.6%; Patched oghttp2 −7.1%, −9.4% to −3.2%" data-tip="Original oghttp2|old|+7.1%|+6.1% to +7.6%;Patched oghttp2|new|−7.1%|−9.4% to −3.2%"><span class="name">unary</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:75.42%;width:6.25%"></b><b class="dot old" style="left:79.58%"></b><b class="bar new" style="left:10.83%;width:25.83%"></b><b class="dot new" style="left:20.42%"></b></span><span class="value">−7.1%</span></div><div class="row" tabindex="0" role="img" aria-label="server_stream: Original oghttp2 +6.1%, +5.0% to +6.7%; Patched oghttp2 −6.8%, −7.9% to −6.4%" data-tip="Original oghttp2|old|+6.1%|+5.0% to +6.7%;Patched oghttp2|new|−6.8%|−7.9% to −6.4%"><span class="name">server_stream</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:70.83%;width:7.08%"></b><b class="dot old" style="left:75.42%"></b><b class="bar new" style="left:17.08%;width:6.25%"></b><b class="dot new" style="left:21.67%"></b></span><span class="value">−6.8%</span></div><div class="row" tabindex="0" role="img" aria-label="mixed: Original oghttp2 +5.7%, +5.4% to +6.4%; Patched oghttp2 −5.1%, −5.6% to −3.9%" data-tip="Original oghttp2|old|+5.7%|+5.4% to +6.4%;Patched oghttp2|new|−5.1%|−5.6% to −3.9%"><span class="name">mixed</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:72.50%;width:4.17%"></b><b class="dot old" style="left:73.75%"></b><b class="bar new" style="left:26.67%;width:7.08%"></b><b class="dot new" style="left:28.75%"></b></span><span class="value">−5.1%</span></div><div class="row" tabindex="0" role="img" aria-label="issue_40070: Original oghttp2 +1.6%, +1.0% to +2.3%; Patched oghttp2 −5.0%, −6.7% to −3.5%" data-tip="Original oghttp2|old|+1.6%|+1.0% to +2.3%;Patched oghttp2|new|−5.0%|−6.7% to −3.5%"><span class="name">issue_40070</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:54.17%;width:5.42%"></b><b class="dot old" style="left:56.67%"></b><b class="bar new" style="left:22.08%;width:13.33%"></b><b class="dot new" style="left:29.17%"></b></span><span class="value">−5.0%</span></div><div class="row" tabindex="0" role="img" aria-label="upload: Original oghttp2 −1.2%, −3.2% to +2.7%; Patched oghttp2 −4.6%, −6.0% to −3.0%" data-tip="Original oghttp2|old|−1.2%|−3.2% to +2.7%;Patched oghttp2|new|−4.6%|−6.0% to −3.0%"><span class="name">upload</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:36.67%;width:24.58%"></b><b class="dot old" style="left:45.00%"></b><b class="bar new" style="left:25.00%;width:12.50%"></b><b class="dot new" style="left:30.83%"></b></span><span class="value">−4.6%</span></div><div class="row" tabindex="0" role="img" aria-label="download: Original oghttp2 +0.6%, −2.0% to +1.1%; Patched oghttp2 −2.7%, −5.0% to −1.7%" data-tip="Original oghttp2|old|+0.6%|−2.0% to +1.1%;Patched oghttp2|new|−2.7%|−5.0% to −1.7%"><span class="name">download</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:41.67%;width:12.92%"></b><b class="dot old" style="left:52.50%"></b><b class="bar new" style="left:29.17%;width:13.75%"></b><b class="dot new" style="left:38.75%"></b></span><span class="value">−2.7%</span></div><div class="row" tabindex="0" role="img" aria-label="browser: Original oghttp2 +10.6%, +9.0% to +11.5%; Patched oghttp2 −1.7%, −4.6% to −0.9%" data-tip="Original oghttp2|old|+10.6%|+9.0% to +11.5%;Patched oghttp2|new|−1.7%|−4.6% to −0.9%"><span class="name">browser</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:87.50%;width:10.42%"></b><b class="dot old" style="left:94.17%"></b><b class="bar new" style="left:30.83%;width:15.42%"></b><b class="dot new" style="left:42.92%"></b></span><span class="value">−1.7%</span></div><div class="row" tabindex="0" role="img" aria-label="client_stream: Original oghttp2 −0.2%, −0.8% to +2.6%; Patched oghttp2 +0.6%, −1.3% to +1.5%" data-tip="Original oghttp2|old|−0.2%|−0.8% to +2.6%;Patched oghttp2|new|+0.6%|−1.3% to +1.5%"><span class="name">client_stream</span><span class="plot"><i class="grid" style="left:8.33%"></i><i class="grid" style="left:29.17%"></i><i class="zero" style="left:50.00%"></i><i class="grid" style="left:70.83%"></i><i class="grid" style="left:91.67%"></i><b class="bar old" style="left:46.67%;width:14.17%"></b><b class="dot old" style="left:49.17%"></b><b class="bar new" style="left:44.58%;width:11.67%"></b><b class="dot new" style="left:52.50%"></b></span><span class="value">+0.6%</span></div><div class="row axis"><span class="name"></span><span class="plot"><span style="left:8.33%">−10%</span><span style="left:29.17%">−5%</span><span style="left:50.00%">0</span><span style="left:70.83%">+5%</span><span style="left:91.67%">+10%</span></span><span class="value"></span></div></div></figure><details><summary>Show the numbers</summary><div class="scroll"><table>
+<thead>
+<tr>
+<th>pattern</th>
+<th>nghttp2</th>
+<th>original oghttp2</th>
+<th>patched oghttp2</th>
+<th>nghttp2, patched build</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>browser</td>
+<td>32.6 us</td>
+<td>+10.6% [+9.0, +11.5]</td>
+<td><strong>-1.7% [-4.6, -0.9]</strong></td>
+<td>-0.3% [-3.4, +1.2]</td>
+</tr>
+<tr>
+<td>client_stream</td>
+<td>249.7 us</td>
+<td>-0.2% [-0.8, +2.6]</td>
+<td>+0.6% [-1.3, +1.5]</td>
+<td>+0.1% [-1.3, +2.3]</td>
+</tr>
+<tr>
+<td>download</td>
+<td>426.6 us</td>
+<td>+0.6% [-2.0, +1.1]</td>
+<td><strong>-2.7% [-5.0, -1.7]</strong></td>
+<td>-1.2% [-1.9, -0.2]</td>
+</tr>
+<tr>
+<td>headers</td>
+<td>16.3 us</td>
+<td>+9.4% [+7.5, +10.3]</td>
+<td><strong>-8.0% [-8.3, -6.3]</strong></td>
+<td>-0.6% [-2.7, -0.3]</td>
+</tr>
+<tr>
+<td>issue_40070</td>
+<td>48.1 us</td>
+<td>-0.4% [-6.6, +2.3]</td>
+<td>-4.1% [-6.3, +3.3]</td>
+<td>+0.1% [-1.1, +0.9]</td>
+</tr>
+<tr>
+<td>many_headers</td>
+<td>107.0 us</td>
+<td>+7.5% [+6.9, +8.2]</td>
+<td><strong>-8.2% [-8.8, -7.7]</strong></td>
+<td>-3.6% [-4.0, -3.2]</td>
+</tr>
+<tr>
+<td>mixed</td>
+<td>51.1 us</td>
+<td>+5.7% [+5.4, +6.4]</td>
+<td><strong>-5.1% [-5.6, -3.9]</strong></td>
+<td>-1.0% [-2.8, -0.1]</td>
+</tr>
+<tr>
+<td>server_stream</td>
+<td>98.9 us</td>
+<td>+6.1% [+5.0, +6.7]</td>
+<td><strong>-6.8% [-7.9, -6.4]</strong></td>
+<td>-1.3% [-2.0, -0.1]</td>
+</tr>
+<tr>
+<td>unary</td>
+<td>23.7 us</td>
+<td>+7.1% [+6.1, +7.6]</td>
+<td><strong>-7.1% [-9.4, -3.2]</strong></td>
+<td>-0.4% [-3.1, +0.4]</td>
+</tr>
+<tr>
+<td>upload</td>
+<td>399.8 us</td>
+<td>-1.2% [-3.2, +2.7]</td>
+<td><strong>-4.6% [-6.0, -3.0]</strong></td>
+<td>-1.7% [-3.3, -0.2]</td>
+</tr>
+</tbody>
+</table></div></details>
+<p><code>issue_40070</code> was too noisy in that run. A dedicated run with 31 repetitions gives <strong>-5.0% [-6.7, -3.5]</strong> for patched oghttp2
+and +1.6% [+1.0, +2.3] for the original. <code>mixed</code> draws from all other patterns, mostly unary and headers only.
+In <code>client_stream</code> the worker was 88 to 96% busy, so its total also reflects read batching. Its user time is -6.1% [-8.0, -4.2].</p>
+<h3 id="codec-only">Codec only</h3>
+<p><code>//test/common/http/http2:codec_speed_test</code>: client plus server codec in memory, gperftools tcmalloc, CPU time per round.</p>
+<figure><figcaption><strong>Codec only: CPU time per round</strong><span>Change against the original nghttp2, which is the 0 line. Left is better. Lines are 95% intervals.</span></figcaption><div class="legend"><span><b class="key old"></b>Original oghttp2</span><span><b class="key new"></b>Patched oghttp2 (value shown)</span></div><div class="chart"><div class="row" tabindex="0" role="img" aria-label="headers_100_streams: Original oghttp2 +9.6%, +9.1% to +10.5%; Patched oghttp2 −23.4%, −23.8% to −23.1%" data-tip="Original oghttp2|old|+9.6%|+9.1% to +10.5%;Patched oghttp2|new|−23.4%|−23.8% to −23.1%"><span class="name">headers_100_streams</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:55.86%;width:2.00%"></b><b class="dot old" style="left:56.57%"></b><b class="bar new" style="left:8.86%;width:1.00%"></b><b class="dot new" style="left:9.43%"></b></span><span class="value">−23.4%</span></div><div class="row" tabindex="0" role="img" aria-label="headers: Original oghttp2 +10.5%, +10.2% to +11.3%; Patched oghttp2 −22.9%, −23.0% to −22.0%" data-tip="Original oghttp2|old|+10.5%|+10.2% to +11.3%;Patched oghttp2|new|−22.9%|−23.0% to −22.0%"><span class="name">headers</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:57.43%;width:1.57%"></b><b class="dot old" style="left:57.86%"></b><b class="bar new" style="left:10.00%;width:1.43%"></b><b class="dot new" style="left:10.14%"></b></span><span class="value">−22.9%</span></div><div class="row" tabindex="0" role="img" aria-label="unary_100_streams: Original oghttp2 +13.0%, +12.4% to +13.8%; Patched oghttp2 −20.8%, −21.0% to −19.9%" data-tip="Original oghttp2|old|+13.0%|+12.4% to +13.8%;Patched oghttp2|new|−20.8%|−21.0% to −19.9%"><span class="name">unary_100_streams</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:60.57%;width:2.00%"></b><b class="dot old" style="left:61.43%"></b><b class="bar new" style="left:12.86%;width:1.57%"></b><b class="dot new" style="left:13.14%"></b></span><span class="value">−20.8%</span></div><div class="row" tabindex="0" role="img" aria-label="unary: Original oghttp2 +11.5%, +10.0% to +13.4%; Patched oghttp2 −20.7%, −22.4% to −19.8%" data-tip="Original oghttp2|old|+11.5%|+10.0% to +13.4%;Patched oghttp2|new|−20.7%|−22.4% to −19.8%"><span class="name">unary</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:57.14%;width:4.86%"></b><b class="dot old" style="left:59.29%"></b><b class="bar new" style="left:10.86%;width:3.71%"></b><b class="dot new" style="left:13.29%"></b></span><span class="value">−20.7%</span></div><div class="row" tabindex="0" role="img" aria-label="server_stream: Original oghttp2 +9.8%, +8.1% to +10.9%; Patched oghttp2 −13.4%, −13.5% to −12.4%" data-tip="Original oghttp2|old|+9.8%|+8.1% to +10.9%;Patched oghttp2|new|−13.4%|−13.5% to −12.4%"><span class="name">server_stream</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:54.43%;width:4.00%"></b><b class="dot old" style="left:56.86%"></b><b class="bar new" style="left:23.57%;width:1.57%"></b><b class="dot new" style="left:23.71%"></b></span><span class="value">−13.4%</span></div><div class="row" tabindex="0" role="img" aria-label="client_stream: Original oghttp2 +9.4%, +8.2% to +10.1%; Patched oghttp2 −12.2%, −14.2% to −11.8%" data-tip="Original oghttp2|old|+9.4%|+8.2% to +10.1%;Patched oghttp2|new|−12.2%|−14.2% to −11.8%"><span class="name">client_stream</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:54.57%;width:2.71%"></b><b class="dot old" style="left:56.29%"></b><b class="bar new" style="left:22.57%;width:3.43%"></b><b class="dot new" style="left:25.43%"></b></span><span class="value">−12.2%</span></div><div class="row" tabindex="0" role="img" aria-label="many_headers: Original oghttp2 +5.3%, +3.2% to +6.6%; Patched oghttp2 −10.5%, −11.9% to −9.8%" data-tip="Original oghttp2|old|+5.3%|+3.2% to +6.6%;Patched oghttp2|new|−10.5%|−11.9% to −9.8%"><span class="name">many_headers</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:47.43%;width:4.86%"></b><b class="dot old" style="left:50.43%"></b><b class="bar new" style="left:25.86%;width:3.00%"></b><b class="dot new" style="left:27.86%"></b></span><span class="value">−10.5%</span></div><div class="row" tabindex="0" role="img" aria-label="issue_40070: Original oghttp2 +0.7%, −0.3% to +2.2%; Patched oghttp2 −8.8%, −9.2% to −7.8%" data-tip="Original oghttp2|old|+0.7%|−0.3% to +2.2%;Patched oghttp2|new|−8.8%|−9.2% to −7.8%"><span class="name">issue_40070</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:42.43%;width:3.57%"></b><b class="dot old" style="left:43.86%"></b><b class="bar new" style="left:29.71%;width:2.00%"></b><b class="dot new" style="left:30.29%"></b></span><span class="value">−8.8%</span></div><div class="row" tabindex="0" role="img" aria-label="new_connections: Original oghttp2 +15.7%, +14.1% to +16.6%; Patched oghttp2 −7.5%, −9.0% to −6.3%" data-tip="Original oghttp2|old|+15.7%|+14.1% to +16.6%;Patched oghttp2|new|−7.5%|−9.0% to −6.3%"><span class="name">new_connections</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:63.00%;width:3.57%"></b><b class="dot old" style="left:65.29%"></b><b class="bar new" style="left:30.00%;width:3.86%"></b><b class="dot new" style="left:32.14%"></b></span><span class="value">−7.5%</span></div><div class="row" tabindex="0" role="img" aria-label="browser: Original oghttp2 +24.8%, +23.2% to +26.8%; Patched oghttp2 −7.1%, −7.9% to −3.7%" data-tip="Original oghttp2|old|+24.8%|+23.2% to +26.8%;Patched oghttp2|new|−7.1%|−7.9% to −3.7%"><span class="name">browser</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:76.00%;width:5.14%"></b><b class="dot old" style="left:78.29%"></b><b class="bar new" style="left:31.57%;width:6.00%"></b><b class="dot new" style="left:32.71%"></b></span><span class="value">−7.1%</span></div><div class="row" tabindex="0" role="img" aria-label="upload: Original oghttp2 +1.5%, −2.3% to +3.8%; Patched oghttp2 −3.8%, −7.8% to −2.7%" data-tip="Original oghttp2|old|+1.5%|−2.3% to +3.8%;Patched oghttp2|new|−3.8%|−7.8% to −2.7%"><span class="name">upload</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:39.57%;width:8.71%"></b><b class="dot old" style="left:45.00%"></b><b class="bar new" style="left:31.71%;width:7.29%"></b><b class="dot new" style="left:37.43%"></b></span><span class="value">−3.8%</span></div><div class="row" tabindex="0" role="img" aria-label="download_64k_window: Original oghttp2 −0.0%, −0.6% to +2.7%; Patched oghttp2 −3.6%, −6.2% to −1.0%" data-tip="Original oghttp2|old|−0.0%|−0.6% to +2.7%;Patched oghttp2|new|−3.6%|−6.2% to −1.0%"><span class="name">download_64k_window</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:42.00%;width:4.71%"></b><b class="dot old" style="left:42.86%"></b><b class="bar new" style="left:34.00%;width:7.43%"></b><b class="dot new" style="left:37.71%"></b></span><span class="value">−3.6%</span></div><div class="row" tabindex="0" role="img" aria-label="download: Original oghttp2 +2.2%, +1.7% to +4.3%; Patched oghttp2 −1.9%, −3.3% to −1.2%" data-tip="Original oghttp2|old|+2.2%|+1.7% to +4.3%;Patched oghttp2|new|−1.9%|−3.3% to −1.2%"><span class="name">download</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:45.29%;width:3.71%"></b><b class="dot old" style="left:46.00%"></b><b class="bar new" style="left:38.14%;width:3.00%"></b><b class="dot new" style="left:40.14%"></b></span><span class="value">−1.9%</span></div><div class="row" tabindex="0" role="img" aria-label="minimal: Original oghttp2 +34.5%, +32.9% to +35.0%; Patched oghttp2 +0.4%, −1.4% to +1.9%" data-tip="Original oghttp2|old|+34.5%|+32.9% to +35.0%;Patched oghttp2|new|+0.4%|−1.4% to +1.9%"><span class="name">minimal</span><span class="plot"><i class="grid" style="left:14.29%"></i><i class="zero" style="left:42.86%"></i><i class="grid" style="left:71.43%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:89.86%;width:3.00%"></b><b class="dot old" style="left:92.14%"></b><b class="bar new" style="left:40.86%;width:4.71%"></b><b class="dot new" style="left:43.43%"></b></span><span class="value">+0.4%</span></div><div class="row axis"><span class="name"></span><span class="plot"><span style="left:14.29%">−20%</span><span style="left:42.86%">0</span><span style="left:71.43%">+20%</span><span style="left:100.00%">+40%</span></span><span class="value"></span></div></div></figure><details><summary>Show the numbers</summary><div class="scroll"><table>
+<thead>
+<tr>
+<th>pattern</th>
+<th>nghttp2</th>
+<th>original oghttp2</th>
+<th>patched oghttp2</th>
+<th>nghttp2, patched build</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>minimal</td>
+<td>1.6 us</td>
+<td>+34.5% [+32.9, +35.0]</td>
+<td>+0.4% [-1.4, +1.9]</td>
+<td>-3.5% [-4.5, -2.6]</td>
+</tr>
+<tr>
+<td>headers</td>
+<td>5.4 us</td>
+<td>+10.5% [+10.2, +11.3]</td>
+<td><strong>-22.9% [-23.0, -22.0]</strong></td>
+<td>-1.8% [-2.6, -1.3]</td>
+</tr>
+<tr>
+<td>headers_100_streams</td>
+<td>507.1 us</td>
+<td>+9.6% [+9.1, +10.5]</td>
+<td><strong>-23.4% [-23.8, -23.1]</strong></td>
+<td>-1.7% [-2.9, +0.2]</td>
+</tr>
+<tr>
+<td>unary</td>
+<td>6.7 us</td>
+<td>+11.5% [+10.0, +13.4]</td>
+<td><strong>-20.7% [-22.4, -19.8]</strong></td>
+<td>-2.4% [-3.6, -0.6]</td>
+</tr>
+<tr>
+<td>unary_100_streams</td>
+<td>619.3 us</td>
+<td>+13.0% [+12.4, +13.8]</td>
+<td><strong>-20.8% [-21.0, -19.9]</strong></td>
+<td>-2.8% [-3.0, -2.0]</td>
+</tr>
+<tr>
+<td>browser</td>
+<td>50.0 us</td>
+<td>+24.8% [+23.2, +26.8]</td>
+<td><strong>-7.1% [-7.9, -3.7]</strong></td>
+<td>-2.6% [-3.7, -1.6]</td>
+</tr>
+<tr>
+<td>issue_40070</td>
+<td>22.9 us</td>
+<td>+0.7% [-0.3, +2.2]</td>
+<td><strong>-8.8% [-9.2, -7.8]</strong></td>
+<td>-1.5% [-2.6, -0.2]</td>
+</tr>
+<tr>
+<td>many_headers</td>
+<td>80.4 us</td>
+<td>+5.3% [+3.2, +6.6]</td>
+<td><strong>-10.5% [-11.9, -9.8]</strong></td>
+<td>-1.3% [-4.1, +0.3]</td>
+</tr>
+<tr>
+<td>server_stream</td>
+<td>344.9 us</td>
+<td>+9.8% [+8.1, +10.9]</td>
+<td><strong>-13.4% [-13.5, -12.4]</strong></td>
+<td>-2.1% [-2.8, -1.9]</td>
+</tr>
+<tr>
+<td>client_stream</td>
+<td>346.2 us</td>
+<td>+9.4% [+8.2, +10.1]</td>
+<td><strong>-12.2% [-14.2, -11.8]</strong></td>
+<td>-3.1% [-4.7, -1.6]</td>
+</tr>
+<tr>
+<td>download</td>
+<td>82.6 us</td>
+<td>+2.2% [+1.7, +4.3]</td>
+<td><strong>-1.9% [-3.3, -1.2]</strong></td>
+<td>-0.4% [-1.6, +1.3]</td>
+</tr>
+<tr>
+<td>upload</td>
+<td>84.7 us</td>
+<td>+1.5% [-2.3, +3.8]</td>
+<td><strong>-3.8% [-7.8, -2.7]</strong></td>
+<td>-2.8% [-5.3, -1.0]</td>
+</tr>
+<tr>
+<td>download_64k_window</td>
+<td>115.8 us</td>
+<td>-0.0% [-0.6, +2.7]</td>
+<td><strong>-3.6% [-6.2, -1.0]</strong></td>
+<td>+1.1% [-1.4, +1.7]</td>
+</tr>
+<tr>
+<td>new_connections</td>
+<td>11.2 us</td>
+<td>+15.7% [+14.1, +16.6]</td>
+<td><strong>-7.5% [-9.0, -6.3]</strong></td>
+<td>-1.3% [-3.3, -0.5]</td>
+</tr>
+</tbody>
+</table></div></details>
+<h2 id="traffic-patterns">Traffic patterns</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>pattern</th>
+<th>shape</th>
+<th>why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>minimal</td>
+<td>4 request headers, 1 response header, no body</td>
+<td>fixed cost per stream</td>
+</tr>
+<tr>
+<td>headers, unary</td>
+<td>13 request headers with fresh ids, 1 KB response with trailers, 1 and 100 streams</td>
+<td>gRPC</td>
+</tr>
+<tr>
+<td>browser</td>
+<td>17 request headers with a 700-byte cookie, 12 response headers, 30 KB body</td>
+<td>duplicate <code>set-cookie</code>, long stable values</td>
+</tr>
+<tr>
+<td>issue_40070</td>
+<td>one random 4 KB <code>user-agent</code>, 5 KB each way</td>
+<td>the reported regression; the field does not fit the HPACK table</td>
+</tr>
+<tr>
+<td>many_headers</td>
+<td>50 headers of 128 bytes each way</td>
+<td>the table overflows on every request</td>
+</tr>
+<tr>
+<td>server_stream, client_stream</td>
+<td>100 messages of 64 bytes</td>
+<td>tokens, events, telemetry</td>
+</tr>
+<tr>
+<td>download, upload</td>
+<td>1 MB</td>
+<td>bulk</td>
+</tr>
+<tr>
+<td>download_64k_window</td>
+<td>1 MB through a 64 KB window</td>
+<td>flow control stalls, WINDOW_UPDATE</td>
+</tr>
+<tr>
+<td>new_connections</td>
+<td>one request per connection</td>
+<td>session setup</td>
+</tr>
+<tr>
+<td>mixed</td>
+<td>weighted mix of the above on shared connections</td>
+<td>closest to production</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="related-issues">Related issues</h2>
+<p>Checked with <code>e2e -verify</code>, which speaks raw HTTP/2 frames, on the original and the patched build, with both libraries.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>issue</th>
+<th>what was checked</th>
+<th>result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://github.com/envoyproxy/envoy/issues/40070">#40070</a> higher CPU and latency</td>
+<td>its traffic pattern, CPU and latency at fixed rates</td>
+<td>see below</td>
+</tr>
+<tr>
+<td><a href="https://github.com/envoyproxy/envoy/issues/40821">#40821</a> trailers lost at 65535 bytes</td>
+<td>seven body sizes around one and two windows</td>
+<td>pass</td>
+</tr>
+<tr>
+<td><a href="https://github.com/envoyproxy/envoy/issues/40085">#40085</a> connection window leak after reset</td>
+<td>30 resets, each followed by more DATA, on a 64 KB window</td>
+<td>pass</td>
+</tr>
+<tr>
+<td><a href="https://github.com/envoyproxy/envoy/issues/48807">#48807</a> pseudo-header after a regular header</td>
+<td>seven malformed header lists, including the connection-specific names whose check changed</td>
+<td>pass</td>
+</tr>
+<tr>
+<td><a href="https://github.com/istio/istio/issues/57154">istio#57154</a> streams stop</td>
+<td>mixed load, slow readers and about 25,000 cancelled downloads on 64 KB windows; every other request completes</td>
+<td>not reproduced, on either build</td>
+</tr>
+<tr>
+<td><a href="https://github.com/envoyproxy/envoy/pull/47987">#47987</a> WINDOW_UPDATE flood</td>
+<td><code>http2_flood_integration_test</code></td>
+<td>pass</td>
+</tr>
+<tr>
+<td><a href="https://github.com/envoyproxy/envoy/issues/48808">#48808</a> duplicate pseudo-headers in UHV builds</td>
+<td>not checked: needs a UHV build, and the receive path it concerns is unchanged</td>
+<td>open upstream</td>
+</tr>
+</tbody>
+</table></div>
+<p>The checks can fail: with the runtime guards of the two fixes off, #40821 and #48807 reproduce as reported
+(<code>results/verify_guards_off.txt</code>).</p>
+<h3 id="40070">#40070</h3>
+<ul>
+<li>The analysis in the last technical comment is right: the hash map built for every header list was the largest avoidable cost.
+  This patch removes it.</li>
+<li>The regression in that thread is larger than what current <code>main</code> shows here. On its own traffic pattern original oghttp2 costs
+  +1.6% CPU, not 15%. The gap on other patterns is up to 11% end to end. Its setup was Xeon and Linux, so this is not a refutation.</li>
+<li>Latency at a fixed rate, patched and original oghttp2 against nghttp2 (9 paired runs of 2 s):</li>
+</ul>
+<figure><figcaption><strong>Latency on the issue_40070 pattern at fixed rates</strong><span>Change against the original nghttp2, which is the 0 line. Left is better. Lines are 95% intervals.</span></figcaption><div class="legend"><span><b class="key old"></b>Original oghttp2</span><span><b class="key new"></b>Patched oghttp2 (value shown)</span></div><div class="chart"><div class="row" tabindex="0" role="img" aria-label="1,000/s p50: Original oghttp2 +0.5%, −1.3% to +1.5%; Patched oghttp2 −1.5%, −3.9% to −1.0%" data-tip="Original oghttp2|old|+0.5%|−1.3% to +1.5%;Patched oghttp2|new|−1.5%|−3.9% to −1.0%"><span class="name">1,000/s p50</span><span class="plot"><i class="grid" style="left:0.00%"></i><i class="grid" style="left:33.33%"></i><i class="zero" style="left:66.67%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:58.00%;width:18.67%"></b><b class="dot old" style="left:70.00%"></b><b class="bar new" style="left:40.67%;width:19.33%"></b><b class="dot new" style="left:56.67%"></b></span><span class="value">−1.5%</span></div><div class="row" tabindex="0" role="img" aria-label="1,000/s p90: Original oghttp2 +0.1%, −1.6% to +0.7%; Patched oghttp2 −3.4%, −4.6% to −2.4%" data-tip="Original oghttp2|old|+0.1%|−1.6% to +0.7%;Patched oghttp2|new|−3.4%|−4.6% to −2.4%"><span class="name">1,000/s p90</span><span class="plot"><i class="grid" style="left:0.00%"></i><i class="grid" style="left:33.33%"></i><i class="zero" style="left:66.67%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:56.00%;width:15.33%"></b><b class="dot old" style="left:67.33%"></b><b class="bar new" style="left:36.00%;width:14.67%"></b><b class="dot new" style="left:44.00%"></b></span><span class="value">−3.4%</span></div><div class="row" tabindex="0" role="img" aria-label="4,000/s p50: Original oghttp2 +1.1%, +0.6% to +1.2%; Patched oghttp2 +0.0%, −0.6% to +0.6%" data-tip="Original oghttp2|old|+1.1%|+0.6% to +1.2%;Patched oghttp2|new|+0.0%|−0.6% to +0.6%"><span class="name">4,000/s p50</span><span class="plot"><i class="grid" style="left:0.00%"></i><i class="grid" style="left:33.33%"></i><i class="zero" style="left:66.67%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:70.67%;width:4.00%"></b><b class="dot old" style="left:74.00%"></b><b class="bar new" style="left:62.67%;width:8.00%"></b><b class="dot new" style="left:66.67%"></b></span><span class="value">+0.0%</span></div><div class="row" tabindex="0" role="img" aria-label="4,000/s p90: Original oghttp2 +0.5%, +0.0% to +1.6%; Patched oghttp2 −0.5%, −1.0% to +0.5%" data-tip="Original oghttp2|old|+0.5%|+0.0% to +1.6%;Patched oghttp2|new|−0.5%|−1.0% to +0.5%"><span class="name">4,000/s p90</span><span class="plot"><i class="grid" style="left:0.00%"></i><i class="grid" style="left:33.33%"></i><i class="zero" style="left:66.67%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:66.67%;width:10.67%"></b><b class="dot old" style="left:70.00%"></b><b class="bar new" style="left:60.00%;width:10.00%"></b><b class="dot new" style="left:63.33%"></b></span><span class="value">−0.5%</span></div><div class="row" tabindex="0" role="img" aria-label="8,000/s p50: Original oghttp2 +2.1%, +1.0% to +3.0%; Patched oghttp2 −3.5%, −9.5% to −1.9%" data-tip="Original oghttp2|old|+2.1%|+1.0% to +3.0%;Patched oghttp2|new|−3.5%|−9.5% to −1.9%"><span class="name">8,000/s p50</span><span class="plot"><i class="grid" style="left:0.00%"></i><i class="grid" style="left:33.33%"></i><i class="zero" style="left:66.67%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:73.33%;width:13.33%"></b><b class="dot old" style="left:80.67%"></b><b class="bar new" style="left:3.33%;width:50.67%"></b><b class="dot new" style="left:43.33%"></b></span><span class="value">−3.5%</span></div><div class="row" tabindex="0" role="img" aria-label="8,000/s p90: Original oghttp2 +0.9%, −0.8% to +2.5%; Patched oghttp2 −2.1%, −3.4% to −1.3%" data-tip="Original oghttp2|old|+0.9%|−0.8% to +2.5%;Patched oghttp2|new|−2.1%|−3.4% to −1.3%"><span class="name">8,000/s p90</span><span class="plot"><i class="grid" style="left:0.00%"></i><i class="grid" style="left:33.33%"></i><i class="zero" style="left:66.67%"></i><i class="grid" style="left:100.00%"></i><b class="bar old" style="left:61.33%;width:22.00%"></b><b class="dot old" style="left:72.67%"></b><b class="bar new" style="left:44.00%;width:14.00%"></b><b class="dot new" style="left:52.67%"></b></span><span class="value">−2.1%</span></div><div class="row axis"><span class="name"></span><span class="plot"><span style="left:0.00%">−10%</span><span style="left:33.33%">−5%</span><span style="left:66.67%">0</span><span style="left:100.00%">+5%</span></span><span class="value"></span></div></div></figure><details><summary>Show the numbers</summary><div class="scroll"><table>
+<thead>
+<tr>
+<th>rate</th>
+<th>percentile</th>
+<th>nghttp2</th>
+<th>original oghttp2</th>
+<th>patched oghttp2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1000/s</td>
+<td>p50</td>
+<td>597 us</td>
+<td>+0.5% [-1.3, +1.5]</td>
+<td><strong>-1.5% [-3.9, -1.0]</strong></td>
+</tr>
+<tr>
+<td>1000/s</td>
+<td>p90</td>
+<td>684 us</td>
+<td>+0.1% [-1.6, +0.7]</td>
+<td><strong>-3.4% [-4.6, -2.4]</strong></td>
+</tr>
+<tr>
+<td>4000/s</td>
+<td>p50</td>
+<td>174 us</td>
+<td>+1.1% [+0.6, +1.2]</td>
+<td>+0.0% [-0.6, +0.6]</td>
+</tr>
+<tr>
+<td>4000/s</td>
+<td>p90</td>
+<td>190 us</td>
+<td>+0.5% [+0.0, +1.6]</td>
+<td>-0.5% [-1.0, +0.5]</td>
+</tr>
+<tr>
+<td>8000/s</td>
+<td>p50</td>
+<td>202 us</td>
+<td>+2.1% [+1.0, +3.0]</td>
+<td><strong>-3.5% [-9.5, -1.9]</strong></td>
+</tr>
+<tr>
+<td>8000/s</td>
+<td>p90</td>
+<td>237 us</td>
+<td>+0.9% [-0.8, +2.5]</td>
+<td><strong>-2.1% [-3.4, -1.3]</strong></td>
+</tr>
+</tbody>
+</table></div></details>
+<p>All arms are slower at 1000/s because idle threads have to wake up.</p>
+<h2 id="what-worked">What worked</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>change</th>
+<th>where</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Flat header list instead of <code>HttpHeaderBlock</code> when submitting headers</td>
+<td>QUICHE</td>
+</tr>
+<tr>
+<td>HPACK encoder table hashes a name once, and a value only when needed; eviction does not touch the index</td>
+<td>QUICHE</td>
+</tr>
+<tr>
+<td>HEADERS serialised into one buffer, DATA frame header on the stack</td>
+<td>QUICHE</td>
+</tr>
+<tr>
+<td>Last found stream cached; connection-specific names matched by size; path checked in one loop</td>
+<td>QUICHE</td>
+</tr>
+<tr>
+<td>Trace logger bypassed unless tracing is on</td>
+<td>QUICHE</td>
+</tr>
+<tr>
+<td>Verbose log threshold checked before the logger lookup, also for HTTP/3</td>
+<td>Envoy</td>
+</tr>
+<tr>
+<td><code>buildHeaders()</code> passes views to oghttp2, which copies once</td>
+<td>Envoy</td>
+</tr>
+</tbody>
+</table></div>
+<p>The changes were measured together, apart from the path check (-1.7% [-2.7, -0.6] on <code>minimal</code>). How the gain splits between
+the others is inferred from profiles, not measured.</p>
+<h2 id="what-failed-or-was-dropped">What failed or was dropped</h2>
+<ul>
+<li><strong>Not indexing fields above 3/4 of the table</strong>, as nghttp2 does: -1.6% [-1.8, -1.5] on <code>issue_40070</code>, nothing elsewhere. Dropped,
+  because it changes the wire format for a small gain. A good candidate to propose to QUICHE on its own.</li>
+<li><strong>First end-to-end harness</strong>: the worker was idle 16 to 41% of the time, and nghttp2 itself moved by 34% between two builds. Those
+  numbers were discarded.</li>
+<li><strong>Two claims from the first version of this report</strong>: "cheaper in every case" was only true for the seven cases tested then, and
+  the nghttp2 streaming check (+1.4% [+0.7, +2.8]) was accepted on its median although its bound exceeded the margin. A rerun
+  with 21 repetitions gives -0.9% [-1.7, -0.9].</li>
+</ul>
+<h2 id="protected-behaviour">Protected behaviour</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>check</th>
+<th>margin</th>
+<th>result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>nghttp2 does not get slower, end to end</td>
+<td>upper bound at most +1.5%, from baseline against itself</td>
+<td>pass in the 21-repetition check of headers, unary, stream and download (bounds -0.9 to 0.0%). In the 11-repetition pattern run the medians are at most +0.1%, but the <code>client_stream</code> bound is +2.3%: unverified for that pattern</td>
+</tr>
+<tr>
+<td>HPACK bytes identical to the original encoder</td>
+<td>exact</td>
+<td>pass on 18.6 MB of random blocks and 2 million table operations</td>
+</tr>
+<tr>
+<td>HEADERS and CONTINUATION bytes identical</td>
+<td>exact</td>
+<td>pass around 16 KB, 32 KB, 70 KB and 200 KB</td>
+</tr>
+<tr>
+<td>Unit, integration and QUICHE adapter tests</td>
+<td>exact</td>
+<td>33 of 33 targets on the final version, with debug assertions</td>
+</tr>
+<tr>
+<td>Fuzz corpora</td>
+<td>exact</td>
+<td>44 seeds pass on the final version, through a plain test binary because fuzz targets are stubs on macOS</td>
+</tr>
+<tr>
+<td>Memory per connection</td>
+<td>bounded by the HPACK table setting</td>
+<td>about 3.6 KB instead of 1.2 KB with 50 live entries, at most 7 KB with the default table; calculated, not measured</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li><code>MultiplexedUpstreamIntegrationTest.NoInitialStreams</code> crashes on macOS on clean <code>upstream/main</code> as well, with both libraries. The
+  other tests of that target pass.</li>
+<li>One intended wire difference: duplicate names that are not adjacent keep their position instead of moving next to the first one,
+  as nghttp2 does. The order of values within a name is unchanged.</li>
+</ul>
+<h2 id="remaining-gap-and-improvement-areas">Remaining gap and improvement areas</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>#</th>
+<th>area</th>
+<th>share of the profile</th>
+<th>where</th>
+<th>idea and risk</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Small-frame buffer handling</td>
+<td>about 27% of small-message streams</td>
+<td>Envoy buffer</td>
+<td><code>Slice</code> moves and drain trackers; every frame creates a transient <code>OwnedImpl</code> and a <code>std::function</code>. Helps nghttp2 equally.</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Huffman decoding</td>
+<td>12% of unary</td>
+<td>QUICHE</td>
+<td>One symbol per lookup; decode several per refill. Untrusted input, so it needs fuzzing.</td>
+</tr>
+<tr>
+<td>3</td>
+<td>HPACK encoding</td>
+<td>12% of unary</td>
+<td>QUICHE</td>
+<td>Size and encoding are two passes; an entry owns two strings.</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Indexing policy</td>
+<td>1.6% of <code>issue_40070</code></td>
+<td>QUICHE</td>
+<td>The dropped 3/4 rule, and not indexing per-request ids. Measure bytes as well.</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Fixed cost per stream</td>
+<td>tie on <code>minimal</code></td>
+<td>QUICHE</td>
+<td><code>queued_frames_</code> and the write scheduler are separate maps keyed by stream id.</td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>buildHeaders()</code></td>
+<td>4% of unary</td>
+<td>Envoy, QUICHE API</td>
+<td>An adapter call that takes a header iterator avoids the vector of variants.</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Validation done twice</td>
+<td>3.4% + 1.7% of unary</td>
+<td>both</td>
+<td><code>HeaderValidator</code> on receive, Envoy again on encode.</td>
+</tr>
+<tr>
+<td>8</td>
+<td>Encoder index memory</td>
+<td>none</td>
+<td>QUICHE</td>
+<td>32-bit hashes shrink a slot from 40 to 32 bytes.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="open-question">Open question</h2>
+<p>Does the gain hold on Linux x86-64 with Google tcmalloc, the setup in which #40070 was reported? <code>e2e/</code> compiles
+for Linux but has not been run there; the same commands would settle it. ASAN, MSAN and TSAN runs are also missing.</p>
+<h2 id="reproduce">Reproduce</h2>
+<pre><code class="language-bash">bazel build -c opt --define tcmalloc=gperftools //test/common/http/http2:codec_speed_test
+</code></pre>
+<p><code>compare.py</code> compares copies of that binary, and <code>e2e/</code> compares Envoy binaries: CPU by default, <code>-latency 1000,4000</code> for fixed
+rates, <code>-verify</code> for the issues. Raw data is in <code>results/</code>. <code>report.py</code> builds <code>report.html</code> from this file and <code>results/</code>. The experiment log is <code>.hone/log.md</code> in the worktree and is not
+committed.</p>
+</main>
+<div id="tip" hidden></div>
+<script>
+const tip = document.getElementById('tip');
+function show(row, x, y) {
+  tip.replaceChildren(...row.dataset.tip.split(';').map(part => {
+    const [label, css, value, interval] = part.split('|');
+    const line = document.createElement('div');
+    const key = document.createElement('b');
+    key.className = css;
+    const strong = document.createElement('strong');
+    strong.textContent = value;
+    const rest = document.createElement('span');
+    rest.textContent = ` ${label}, ${interval}`;
+    line.append(key, strong, rest);
+    return line;
+  }));
+  tip.hidden = false;
+  const box = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(x + 14, innerWidth - box.width - 8)) + 'px';
+  tip.style.top = (y + box.height + 24 > innerHeight ? y - box.height - 14 : y + 16) + 'px';
+}
+for (const row of document.querySelectorAll('[data-tip]')) {
+  row.addEventListener('pointermove', e => show(row, e.clientX, e.clientY));
+  row.addEventListener('pointerleave', () => { tip.hidden = true; });
+  row.addEventListener('focus', () => {
+    const r = row.getBoundingClientRect();
+    show(row, r.left + 112, r.bottom - 8);
+  });
+  row.addEventListener('blur', () => { tip.hidden = true; });
+}
+</script>
+</body>
+</html>

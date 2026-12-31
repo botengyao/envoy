@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>oghttp2 CPU versus nghttp2</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --surface: #ffffff; --ink: #191919; --muted: #666666; --grid: #e7e7e7; --axis: #8a8a8a;
+  --code: #f4f4f4; --hover: #f6f8fb; --link: #1b64be; --new: #257de0; --old: #f47230;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --grid: #303030; --axis: #7a7a7a;
+    --code: #262626; --hover: #222428; --link: #6aabf1; --new: #338ced; --old: #e76624;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--surface); color: var(--ink);
+  font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 860px; margin: 0 auto; padding: 48px 20px 96px; }
+h1 { font-size: 32px; line-height: 1.2; margin: 0 0 16px; text-wrap: balance; }
+h2 { font-size: 23px; line-height: 1.3; margin: 56px 0 12px; }
+h3 { font-size: 18px; margin: 36px 0 8px; }
+p, ul { max-width: 72ch; }
+li { margin: 6px 0; }
+a { color: var(--link); }
+nav { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 0 24px; font-size: 14px; }
+nav a { text-decoration: none; padding: 4px 0; }
+nav a:hover { text-decoration: underline; }
+code { font: 0.875em ui-monospace, Menlo, monospace; background: var(--code); padding: 1px 4px;
+  border-radius: 3px; overflow-wrap: anywhere; }
+pre { background: var(--code); padding: 12px 14px; border-radius: 6px; overflow-x: auto; }
+pre code { padding: 0; background: none; overflow-wrap: normal; }
+.scroll { overflow-x: auto; margin: 16px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; line-height: 1.45;
+  font-variant-numeric: tabular-nums; }
+th, td { text-align: left; vertical-align: top; padding: 8px 14px 8px 0;
+  border-bottom: 1px solid var(--grid); min-width: 90px; }
+th { color: var(--muted); font-weight: 600; }
+details table { white-space: nowrap; }
+summary { cursor: pointer; font-size: 14px; color: var(--link); padding: 6px 0; }
+
+figure { margin: 24px 0 8px; }
+figcaption strong { display: block; }
+figcaption span { display: block; color: var(--muted); font-size: 14px; max-width: 72ch; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 12px 0 6px; font-size: 14px;
+  color: var(--muted); }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 7px; }
+.row { display: grid; grid-template-columns: 168px 1fr 64px; align-items: center; height: 34px;
+  font-size: 14px; }
+.row:not(.axis):hover, .row:focus-visible { background: var(--hover); }
+.row:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+.name { overflow-wrap: anywhere; line-height: 1.2; padding-right: 8px; }
+.value { text-align: right; font-variant-numeric: tabular-nums; }
+.plot { position: relative; height: 100%; }
+.plot i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--grid); }
+.plot i.zero { background: var(--axis); }
+.plot b { position: absolute; }
+.bar { height: 2px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; margin-left: -4px; }
+.old { background: var(--old); }
+.new { background: var(--new); }
+.bar.old { top: 10px; } .dot.old { top: 7px; }
+.bar.new { top: 22px; } .dot.new { top: 19px; }
+.axis { height: 24px; color: var(--muted); font-size: 13px; }
+.axis .plot span { position: absolute; top: 4px; transform: translateX(-50%); white-space: nowrap; }
+@media (max-width: 560px) {
+  main { padding-top: 28px; }
+  h1 { font-size: 26px; }
+  .row { grid-template-columns: 112px 1fr 56px; font-size: 13px; }
+}
+#tip { position: fixed; z-index: 2; pointer-events: none; background: var(--surface);
+  border: 1px solid var(--axis); border-radius: 6px; padding: 8px 12px; font-size: 13px;
+  line-height: 1.5; max-width: calc(100vw - 16px); }
+#tip[hidden] { display: none; }
+#tip b { display: inline-block; width: 12px; height: 2px; margin: 0 7px 4px 0; }
+#tip span { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+{{BODY}}
+</main>
+<div id="tip" hidden></div>
+<script>
+const tip = document.getElementById('tip');
+function show(row, x, y) {
+  tip.replaceChildren(...row.dataset.tip.split(';').map(part => {
+    const [label, css, value, interval] = part.split('|');
+    const line = document.createElement('div');
+    const key = document.createElement('b');
+    key.className = css;
+    const strong = document.createElement('strong');
+    strong.textContent = value;
+    const rest = document.createElement('span');
+    rest.textContent = ` ${label}, ${interval}`;
+    line.append(key, strong, rest);
+    return line;
+  }));
+  tip.hidden = false;
+  const box = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(x + 14, innerWidth - box.width - 8)) + 'px';
+  tip.style.top = (y + box.height + 24 > innerHeight ? y - box.height - 14 : y + 16) + 'px';
+}
+for (const row of document.querySelectorAll('[data-tip]')) {
+  row.addEventListener('pointermove', e => show(row, e.clientX, e.clientY));
+  row.addEventListener('pointerleave', () => { tip.hidden = true; });
+  row.addEventListener('focus', () => {
+    const r = row.getBoundingClientRect();
+    show(row, r.left + 112, r.bottom - 8);
+  });
+  row.addEventListener('blur', () => { tip.hidden = true; });
+}
+</script>
+</body>
+</html>
