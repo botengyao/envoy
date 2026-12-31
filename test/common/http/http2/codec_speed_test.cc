@@ -1,6 +1,7 @@
 // Compares the CPU cost of the HTTP/2 codec on top of nghttp2 and oghttp2. Every benchmark takes
 // the library as its first argument: 0 is nghttp2 and 1 is oghttp2.
 
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -115,20 +116,29 @@ public:
 // A client and a server codec joined by in-memory buffers.
 class CodecPair : public ServerConnectionCallbacks {
 public:
-  explicit CodecPair(bool use_oghttp2)
+  CodecPair(bool use_oghttp2, uint32_t window)
       : api_(createApi(time_system_)), dispatcher_(api_->allocateDispatcher("benchmark")),
         client_connection_(*dispatcher_), server_connection_(*dispatcher_),
         stats_(CodecStats::atomicGet(stats_ptr_, *store_.rootScope())) {
     envoy::config::core::v3::Http2ProtocolOptions base;
     base.mutable_use_oghttp2_codec()->set_value(use_oghttp2);
-    base.mutable_initial_stream_window_size()->set_value(16 * 1024 * 1024);
-    base.mutable_initial_connection_window_size()->set_value(64 * 1024 * 1024);
-    const auto options = ::Envoy::Http2::Utility::initializeAndValidateOptions(base).value();
+    base.mutable_initial_stream_window_size()->set_value(window);
+    base.mutable_initial_connection_window_size()->set_value(4 * window);
+    options_ = ::Envoy::Http2::Utility::initializeAndValidateOptions(base).value();
+    reconnect();
+  }
+
+  // Replaces both codecs, which includes the connection preface and the SETTINGS exchange.
+  void reconnect() {
+    client_.reset();
+    server_.reset();
+    client_connection_.output_.drain(client_connection_.output_.length());
+    server_connection_.output_.drain(server_connection_.output_.length());
     client_ = std::make_unique<ClientConnectionImpl>(client_connection_, client_callbacks_, stats_,
-                                                     random_, options, 60, 100,
+                                                     random_, options_, 60, 100,
                                                      ProdNghttp2SessionFactory::get());
     server_ = std::make_unique<ServerConnectionImpl>(
-        server_connection_, *this, stats_, random_, options, 60, 100,
+        server_connection_, *this, stats_, random_, options_, 60, 100,
         envoy::config::core::v3::HttpProtocolOptions::ALLOW, overload_manager_);
     exchange();
   }
@@ -195,6 +205,8 @@ public:
   std::vector<std::unique_ptr<BenchmarkRequestDecoder>> request_decoders_;
   std::vector<std::unique_ptr<BenchmarkResponseDecoder>> response_decoders_;
   uint32_t next_request_decoder_{};
+  uint64_t wire_bytes_{};
+  envoy::config::core::v3::Http2ProtocolOptions options_;
   std::unique_ptr<ClientConnectionImpl> client_;
   std::unique_ptr<ServerConnectionImpl> server_;
 
@@ -206,13 +218,14 @@ private:
     return Api::createApiForTest(time_system);
   }
 
-  static void deliver(Buffer::OwnedImpl& wire, ConnectionImpl& codec) {
+  void deliver(Buffer::OwnedImpl& wire, ConnectionImpl& codec) {
     if (wire.length() == 0) {
       return;
     }
     // Copy as a socket would, so that the receiver does not reuse the sender's slices.
     Buffer::OwnedImpl input;
     const uint64_t length = wire.length();
+    wire_bytes_ += length;
     auto reservation = input.reserveSingleSlice(length);
     wire.copyOut(0, length, reservation.slice().mem_);
     reservation.commit(length);
@@ -222,59 +235,150 @@ private:
   }
 };
 
-// Values that change on every request defeat the HPACK dynamic table, as ids and paths do in
-// production.
+using HeaderList = std::vector<std::pair<std::string, std::string>>;
+
+// Values that change on every request defeat the HPACK dynamic table, as ids do in production.
 std::string uniqueId(uint64_t n) {
   return absl::StrCat("7f3d9b1c-52ae-4c0e-9d41-",
                       absl::Hex(n * 0x9E3779B97F4A7C15, absl::kZeroPad16));
 }
 
-RequestHeaderMapPtr requestHeaders(uint64_t n) {
-  RequestHeaderMapPtr headers = RequestHeaderMapImpl::create();
-  headers->setReferenceMethod(Headers::get().MethodValues.Post);
-  headers->setReferenceScheme(Headers::get().SchemeValues.Https);
-  headers->setHost("inventory.prod.example.com");
-  headers->setPath(absl::StrCat("/v1/items/", n, "?region=us-east-1&verbose=true"));
-  headers->setContentType("application/grpc");
-  headers->setUserAgent("grpc-go/1.68.0");
-  headers->setTE("trailers");
-  headers->setRequestId(uniqueId(n));
-  headers->setForwardedFor("10.24.118.7");
-  headers->setForwardedProto("https");
-  headers->setEnvoyExpectedRequestTimeoutMs(15000);
-  headers->addCopy(LowerCaseString("traceparent"),
-                   absl::StrCat("00-", uniqueId(n + 1), "-00f067aa0ba902b7-01"));
-  headers->addCopy(LowerCaseString("authorization"),
-                   "Bearer eyJhbGciOiJSUzI1NiIsImtpZCI6IjEifQ.eyJzdWIiOiJzcGlmZmU6Ly9leGFtcGxlLmNvb"
-                   "S9ucy9wcm9kL3NhL2Zyb250ZW5kIiwiZXhwIjoxNzk4NzQwMDAwfQ.c2lnbmF0dXJl");
+// Alphanumeric characters without repetition, so that the cost of Huffman coding is realistic.
+std::string randomText(uint64_t seed, size_t size) {
+  constexpr absl::string_view Alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  std::string text;
+  for (size_t i = 0; i < size; ++i) {
+    seed = seed * 6364136223846793005 + 1442695040888963407;
+    text.push_back(Alphabet[(seed >> 33) % Alphabet.size()]);
+  }
+  return text;
+}
+
+HeaderList minimalRequest(uint64_t) { return {}; }
+
+HeaderList grpcRequest(uint64_t n) {
+  return {{"content-type", "application/grpc"},
+          {"user-agent", "grpc-go/1.68.0"},
+          {"te", "trailers"},
+          {"x-request-id", uniqueId(n)},
+          {"x-forwarded-for", "10.24.118.7"},
+          {"x-forwarded-proto", "https"},
+          {"x-envoy-expected-rq-timeout-ms", "15000"},
+          {"traceparent", absl::StrCat("00-", uniqueId(n + 1), "-00f067aa0ba902b7-01")},
+          {"authorization", absl::StrCat("Bearer ", randomText(1, 160))}};
+}
+
+HeaderList browserRequest(uint64_t n) {
+  return {{"user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                         "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"},
+          {"accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
+                     "image/webp,image/apng,*/*;q=0.8"},
+          {"accept-encoding", "gzip, deflate, br, zstd"},
+          {"accept-language", "en-US,en;q=0.9"},
+          {"cookie", absl::StrCat("session=", randomText(2, 400), "; prefs=", randomText(3, 300))},
+          {"sec-ch-ua", "\"Chromium\";v=\"143\", \"Not A(Brand\";v=\"24\""},
+          {"sec-ch-ua-mobile", "?0"},
+          {"sec-ch-ua-platform", "\"macOS\""},
+          {"sec-fetch-dest", "document"},
+          {"sec-fetch-mode", "navigate"},
+          {"sec-fetch-site", "same-origin"},
+          {"referer", absl::StrCat("https://shop.example.com/category/", n % 37)},
+          {"x-request-id", uniqueId(n)}};
+}
+
+HeaderList browserResponse(uint64_t n) {
+  return {{"content-type", "text/html; charset=utf-8"},
+          {"cache-control", "private, max-age=0, must-revalidate"},
+          {"etag", absl::StrCat("\"", uniqueId(n), "\"")},
+          {"last-modified", "Thu, 31 Dec 2026 16:00:00 GMT"},
+          {"vary", "Accept-Encoding, Cookie"},
+          {"strict-transport-security", "max-age=63072000; includeSubDomains; preload"},
+          {"content-security-policy",
+           absl::StrCat("default-src 'self'; script-src ", randomText(4, 200))},
+          {"set-cookie", absl::StrCat("session=", uniqueId(n), "; Path=/; Secure; HttpOnly")},
+          {"set-cookie", absl::StrCat("seen=", n, "; Path=/; Secure")},
+          {"x-content-type-options", "nosniff"},
+          {"x-frame-options", "SAMEORIGIN"}};
+}
+
+// https://github.com/envoyproxy/envoy/issues/40070: the only extra header is a 4 KB user agent,
+// which does not fit into the default HPACK table.
+HeaderList oversizedUserAgentRequest(uint64_t) {
+  return {{"content-type", "application/grpc"},
+          {"te", "trailers"},
+          {"user-agent", randomText(5, 4096)}};
+}
+
+// The working set of one request exceeds the default HPACK table, so every field is evicted before
+// it repeats.
+HeaderList manyHeaders(uint64_t) {
+  HeaderList headers;
+  for (uint64_t i = 0; i < 50; ++i) {
+    headers.push_back({absl::StrCat("x-custom-header-", i), randomText(100 + i, 128)});
+  }
   return headers;
 }
 
-ResponseHeaderMapPtr responseHeaders(uint64_t n) {
-  ResponseHeaderMapPtr headers = ResponseHeaderMapImpl::create();
-  headers->setStatus(200);
-  headers->setContentType("application/grpc");
-  headers->setServer("envoy");
-  headers->setDate("Thu, 31 Dec 2026 17:00:00 GMT");
-  headers->setEnvoyUpstreamServiceTime(n % 97);
-  headers->addCopy(LowerCaseString("grpc-accept-encoding"), "identity,deflate,gzip");
-  headers->addCopy(LowerCaseString("x-request-id"), uniqueId(n));
-  return headers;
+HeaderList apiResponse(uint64_t n) {
+  return {{"content-type", "application/grpc"},
+          {"server", "envoy"},
+          {"date", "Thu, 31 Dec 2026 17:00:00 GMT"},
+          {"x-envoy-upstream-service-time", absl::StrCat(n % 97)},
+          {"grpc-accept-encoding", "identity,deflate,gzip"},
+          {"x-request-id", uniqueId(n)}};
 }
 
-// Args: library, concurrent streams, request body bytes, response body bytes, DATA writes per
-// response, whether the response has trailers.
+struct Pattern {
+  const char* name;
+  HeaderList (*request_headers)(uint64_t);
+  HeaderList (*response_headers)(uint64_t);
+  uint32_t streams;
+  uint64_t request_bytes;
+  uint64_t request_writes;
+  uint64_t response_bytes;
+  uint64_t response_writes;
+  bool trailers;
+  // The initial window of a stream. The connection window is four times as large.
+  uint32_t window;
+  // The number of rounds before the connection is replaced, 0 for never.
+  uint32_t rounds_per_connection;
+};
+
+constexpr uint32_t LargeWindow = 16 * 1024 * 1024;
+
+constexpr Pattern Patterns[] = {
+    // A health check or a cache hit.
+    {"minimal", minimalRequest, minimalRequest, 1, 0, 0, 0, 0, false, LargeWindow, 0},
+    {"headers", grpcRequest, apiResponse, 1, 0, 0, 0, 0, false, LargeWindow, 0},
+    {"headers_100_streams", grpcRequest, apiResponse, 100, 0, 0, 0, 0, false, LargeWindow, 0},
+    {"unary", grpcRequest, apiResponse, 1, 256, 1, 1024, 1, true, LargeWindow, 0},
+    {"unary_100_streams", grpcRequest, apiResponse, 100, 256, 1, 1024, 1, true, LargeWindow, 0},
+    {"browser", browserRequest, browserResponse, 6, 0, 0, 30000, 2, false, LargeWindow, 0},
+    {"issue_40070", oversizedUserAgentRequest, apiResponse, 1, 5120, 1, 5120, 1, true, LargeWindow,
+     0},
+    {"many_headers", manyHeaders, manyHeaders, 1, 0, 0, 0, 0, false, LargeWindow, 0},
+    // Server-sent events or tokens of a model.
+    {"server_stream", grpcRequest, apiResponse, 10, 256, 1, 6400, 100, true, LargeWindow, 0},
+    {"client_stream", grpcRequest, apiResponse, 10, 6400, 100, 64, 1, true, LargeWindow, 0},
+    {"download", grpcRequest, apiResponse, 1, 0, 0, 1048576, 16, false, LargeWindow, 0},
+    {"upload", grpcRequest, apiResponse, 1, 1048576, 16, 0, 0, false, LargeWindow, 0},
+    // The sender runs out of window about 16 times.
+    {"download_64k_window", grpcRequest, apiResponse, 1, 0, 0, 1048576, 16, false, 65535, 0},
+    {"new_connections", grpcRequest, apiResponse, 1, 256, 1, 1024, 1, true, LargeWindow, 1},
+};
+
+// Args: library, index into Patterns.
 void codecRoundTrip(benchmark::State& state) {
-  const uint32_t streams = state.range(1);
-  const uint64_t request_bytes = state.range(2);
-  const uint64_t response_bytes = state.range(3);
-  const uint64_t writes = state.range(4);
-  const bool trailers = state.range(5) != 0;
-
-  CodecPair pair(state.range(0) != 0);
-  pair.setStreams(streams);
-  const std::string request_body(request_bytes, 'q');
-  const std::string response_chunk(writes > 0 ? response_bytes / writes : 0, 'r');
+  const bool use_oghttp2 = state.range(0) != 0;
+  const Pattern& pattern = Patterns[state.range(1)];
+  state.SetLabel(pattern.name);
+  const bool request_ends_with_headers = pattern.request_writes == 0;
+  const bool response_ends_with_headers = pattern.response_writes == 0 && !pattern.trailers;
+  const std::string request_chunk(
+      request_ends_with_headers ? 0 : pattern.request_bytes / pattern.request_writes, 'q');
+  const std::string response_chunk(
+      pattern.response_writes == 0 ? 0 : pattern.response_bytes / pattern.response_writes, 'r');
   ResponseTrailerMapPtr response_trailers = ResponseTrailerMapImpl::create();
   response_trailers->setGrpcStatus(0);
   response_trailers->setGrpcMessage("");
@@ -284,56 +388,71 @@ void codecRoundTrip(benchmark::State& state) {
   std::vector<RequestHeaderMapPtr> request_headers;
   std::vector<ResponseHeaderMapPtr> response_headers;
   for (uint32_t i = 0; i < DistinctRequests; ++i) {
-    request_headers.push_back(requestHeaders(i));
-    response_headers.push_back(responseHeaders(i));
+    RequestHeaderMapPtr request = RequestHeaderMapImpl::create();
+    request->setReferenceMethod(Headers::get().MethodValues.Post);
+    request->setReferenceScheme(Headers::get().SchemeValues.Https);
+    request->setHost("inventory.prod.example.com");
+    request->setPath(absl::StrCat("/v1/items/", i, "?region=us-east-1&verbose=true"));
+    for (const auto& [name, value] : pattern.request_headers(i)) {
+      request->addCopy(LowerCaseString(name), value);
+    }
+    request_headers.push_back(std::move(request));
+    ResponseHeaderMapPtr response = ResponseHeaderMapImpl::create();
+    response->setStatus(200);
+    for (const auto& [name, value] : pattern.response_headers(i)) {
+      response->addCopy(LowerCaseString(name), value);
+    }
+    response_headers.push_back(std::move(response));
   }
 
+  auto pair = std::make_unique<CodecPair>(use_oghttp2, pattern.window);
+  pair->setStreams(pattern.streams);
   uint64_t n = 0;
+  uint64_t round = 0;
+  std::vector<RequestEncoder*> encoders(pattern.streams);
   for (auto _ : state) { // NOLINT
-    for (uint32_t i = 0; i < streams; ++i) {
-      RequestEncoder& encoder = pair.client_->newStream(*pair.response_decoders_[i]);
-      const Status status =
-          encoder.encodeHeaders(*request_headers[(n + i) % DistinctRequests], request_bytes == 0);
+    if (pattern.rounds_per_connection > 0 && round++ % pattern.rounds_per_connection == 0) {
+      pair->reconnect();
+    }
+    for (uint32_t i = 0; i < pattern.streams; ++i) {
+      encoders[i] = &pair->client_->newStream(*pair->response_decoders_[i]);
+      const Status status = encoders[i]->encodeHeaders(*request_headers[(n + i) % DistinctRequests],
+                                                       request_ends_with_headers);
       RELEASE_ASSERT(status.ok(), "");
-      if (request_bytes > 0) {
-        Buffer::OwnedImpl body(request_body);
-        encoder.encodeData(body, true);
+    }
+    for (uint64_t write = 0; write < pattern.request_writes; ++write) {
+      for (uint32_t i = 0; i < pattern.streams; ++i) {
+        Buffer::OwnedImpl body(request_chunk);
+        encoders[i]->encodeData(body, write + 1 == pattern.request_writes);
       }
     }
-    pair.exchange();
-    for (uint32_t i = 0; i < streams; ++i) {
-      pair.request_decoders_[i]->encoder_->encodeHeaders(
-          *response_headers[(n + i) % DistinctRequests], writes == 0 && !trailers);
+    pair->exchange();
+    for (uint32_t i = 0; i < pattern.streams; ++i) {
+      pair->request_decoders_[i]->encoder_->encodeHeaders(
+          *response_headers[(n + i) % DistinctRequests], response_ends_with_headers);
     }
-    for (uint64_t write = 0; write < writes; ++write) {
-      for (uint32_t i = 0; i < streams; ++i) {
+    for (uint64_t write = 0; write < pattern.response_writes; ++write) {
+      for (uint32_t i = 0; i < pattern.streams; ++i) {
         Buffer::OwnedImpl body(response_chunk);
-        pair.request_decoders_[i]->encoder_->encodeData(body, write + 1 == writes && !trailers);
+        pair->request_decoders_[i]->encoder_->encodeData(
+            body, write + 1 == pattern.response_writes && !pattern.trailers);
       }
     }
-    if (trailers) {
-      for (uint32_t i = 0; i < streams; ++i) {
-        pair.request_decoders_[i]->encoder_->encodeTrailers(*response_trailers);
+    if (pattern.trailers) {
+      for (uint32_t i = 0; i < pattern.streams; ++i) {
+        pair->request_decoders_[i]->encoder_->encodeTrailers(*response_trailers);
       }
     }
-    pair.finishRound();
-    n += streams;
+    pair->finishRound();
+    n += pattern.streams;
   }
-  state.SetItemsProcessed(state.iterations() * streams);
+  state.SetItemsProcessed(state.iterations() * pattern.streams);
+  state.counters["wire_bytes"] = benchmark::Counter(static_cast<double>(pair->wire_bytes_) /
+                                                    (state.iterations() * pattern.streams));
 }
-
 BENCHMARK(codecRoundTrip)
-    ->ArgNames({"og", "streams", "req", "resp", "writes", "trailers"})
-    // Headers only.
-    ->ArgsProduct({{0, 1}, {1, 100}, {0}, {0}, {0}, {0}})
-    // Unary gRPC.
-    ->ArgsProduct({{0, 1}, {1, 100}, {256}, {1024}, {1}, {1}})
-    // Streaming with small messages.
-    ->ArgsProduct({{0, 1}, {10}, {256}, {6400}, {100}, {1}})
-    // Bulk download.
-    ->ArgsProduct({{0, 1}, {1}, {0}, {1048576}, {16}, {0}})
-    // Bulk upload.
-    ->ArgsProduct({{0, 1}, {1}, {1048576}, {0}, {0}, {0}});
+    ->ArgNames({"og", "pattern"})
+    ->ArgsProduct({{0, 1}, benchmark::CreateDenseRange(0, std::size(Patterns) - 1, 1)});
 
 } // namespace
 } // namespace Http2

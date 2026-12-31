@@ -1,11 +1,20 @@
 diff --git a/quiche/http2/adapter/header_validator.cc b/quiche/http2/adapter/header_validator.cc
-index 41cdff8..665c30d 100644
+index 41cdff8..012fc65 100644
 --- a/quiche/http2/adapter/header_validator.cc
 +++ b/quiche/http2/adapter/header_validator.cc
-@@ -72,6 +72,25 @@ bool IsValidMethod(absl::string_view method) {
+@@ -72,6 +72,34 @@ bool IsValidMethod(absl::string_view method) {
    return AllCharsInMap(method, valid_chars);
  }
  
++// Much faster than find_first_of(), which searches the set for every character.
++bool ContainsSpaceOrTab(absl::string_view str) {
++  bool found = false;
++  for (const char c : str) {
++    found |= (c == ' ') | (c == '\t');
++  }
++  return found;
++}
++
 +// `key` must be a valid HTTP/2 header name, i.e. lowercase. Equivalent to a
 +// lookup in GetInvalidHttp2HeaderSet() without hashing every header name.
 +// TODO(b/78024822): Remove the "upgrade" here once it's added to
@@ -28,7 +37,16 @@ index 41cdff8..665c30d 100644
  }  // namespace
  
  void HeaderValidator::StartHeaderBlock() {
-@@ -206,9 +225,7 @@ HeaderValidator::HeaderStatus HeaderValidator::ValidateSingleHeader(
+@@ -139,7 +167,7 @@ HeaderValidator::HeaderStatus HeaderValidator::ValidateSingleHeader(
+         if (!IsValidPath(value, allow_fragment_in_path_)) {
+           return HEADER_FIELD_INVALID;
+         }
+-      } else if (value.find_first_of(" \t") != absl::string_view::npos) {
++      } else if (ContainsSpaceOrTab(value)) {
+         // Tab and space are not valid path characters.
+         return HEADER_FIELD_INVALID;
+       }
+@@ -206,9 +234,7 @@ HeaderValidator::HeaderStatus HeaderValidator::ValidateSingleHeader(
        }
      } else if (key == "te" && value != "trailers") {
        return HEADER_FIELD_INVALID;

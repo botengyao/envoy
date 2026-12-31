@@ -1,0 +1,6 @@
+issue_40070    1000 qps p50  base_ng    597 us  | base_og +0.5% [-1.3,+1.5]  | new_og -1.5% [-3.9,-1.0]
+issue_40070    1000 qps p90  base_ng    684 us  | base_og +0.1% [-1.6,+0.7]  | new_og -3.4% [-4.6,-2.4]
+issue_40070    4000 qps p50  base_ng    174 us  | base_og +1.1% [+0.6,+1.2]  | new_og +0.0% [-0.6,+0.6]
+issue_40070    4000 qps p90  base_ng    190 us  | base_og +0.5% [+0.0,+1.6]  | new_og -0.5% [-1.0,+0.5]
+issue_40070    8000 qps p50  base_ng    202 us  | base_og +2.1% [+1.0,+3.0]  | new_og -3.5% [-9.5,-1.9]
+issue_40070    8000 qps p90  base_ng    237 us  | base_og +0.9% [-0.8,+2.5]  | new_og -2.1% [-3.4,-1.3]

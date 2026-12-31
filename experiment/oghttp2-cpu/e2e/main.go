@@ -6,11 +6,9 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"math/rand"
 	"net"
 	"net/http"
@@ -25,21 +23,6 @@ import (
 	"syscall"
 	"time"
 )
-
-type scenario struct {
-	name     string
-	path     string
-	reqBody  int
-	requests int
-	respSize int64
-}
-
-var scenarios = []scenario{
-	{"headers", "/headers", 0, 60000, 0},
-	{"unary", "/unary", 256, 50000, 1024},
-	{"stream", "/stream", 256, 12000, 6400},
-	{"download", "/download", 0, 3000, 1 << 20},
-}
 
 const (
 	connections = 16
@@ -69,50 +52,15 @@ func freePort() int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-func startUpstream() []int {
-	mega := bytes.Repeat([]byte("d"), 1<<20)
-	var n atomic.Uint64
-	common := func(w http.ResponseWriter) {
-		w.Header().Set("content-type", "application/grpc")
-		w.Header().Set("grpc-accept-encoding", "identity,deflate,gzip")
-		w.Header().Set("x-response-id", fmt.Sprintf("%016x", n.Add(1)*0x9E3779B97F4A7C15))
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/headers", func(w http.ResponseWriter, r *http.Request) { common(w) })
-	mux.HandleFunc("/unary", func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
-		w.Header().Set("Trailer", "grpc-status")
-		common(w)
-		w.Write(mega[:1024])
-		w.Header().Set("grpc-status", "0")
-	})
-	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
-		common(w)
-		for i := 0; i < 100; i++ {
-			w.Write(mega[:64])
-			w.(http.Flusher).Flush()
-		}
-	})
-	mux.HandleFunc("/download", func(w http.ResponseWriter, r *http.Request) {
-		common(w)
-		w.Write(mega)
-	})
-	protocols := new(http.Protocols)
-	protocols.SetUnencryptedHTTP2(true)
-	var ports []int
-	for i := 0; i < endpoints; i++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		check(err)
-		go (&http.Server{Handler: mux, Protocols: protocols,
-			HTTP2: &http.HTTP2Config{MaxConcurrentStreams: 1000}}).Serve(l)
-		ports = append(ports, l.Addr().(*net.TCPAddr).Port)
-	}
-	return ports
-}
+// runtimeGuards holds the entries of the static runtime layer.
+var runtimeGuards = "      e2e: true\n"
 
 const config = `
-static_resources:
+layered_runtime:
+  layers:
+  - name: static
+    static_layer:
+%[5]sstatic_resources:
   listeners:
   - address: {socket_address: {address: 127.0.0.1, port_value: %[1]d}}
     filter_chains:
@@ -122,12 +70,16 @@ static_resources:
           "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
           stat_prefix: ingress
           codec_type: HTTP2
-          http2_protocol_options: {use_oghttp2_codec: %[3]t}
+          http2_protocol_options: {use_oghttp2_codec: %[3]t%[4]s}
           route_config:
             virtual_hosts:
             - name: all
               domains: ["*"]
-              routes: [{match: {prefix: "/"}, route: {cluster: upstream, timeout: 0s}}]
+              routes:
+              - match: {prefix: "/hang"}
+                route: {cluster: upstream, timeout: 0.05s}
+              - match: {prefix: "/"}
+                route: {cluster: upstream, timeout: 0s}
           http_filters:
           - name: envoy.filters.http.router
             typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}
@@ -137,13 +89,13 @@ static_resources:
     typed_extension_protocol_options:
       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-        explicit_http_config: {http2_protocol_options: {use_oghttp2_codec: %[3]t}}
+        explicit_http_config: {http2_protocol_options: {use_oghttp2_codec: %[3]t%[4]s}}
     load_assignment:
       cluster_name: upstream
       endpoints: [{lb_endpoints: [%[2]s]}]
 `
 
-func (a *arm) start(upstream []int, dir string, id int) {
+func (a *arm) start(upstream []int, dir string, id int, windows string) {
 	var hosts []string
 	for _, port := range upstream {
 		hosts = append(hosts, fmt.Sprintf(
@@ -151,7 +103,7 @@ func (a *arm) start(upstream []int, dir string, id int) {
 	}
 	a.port = freePort()
 	path := filepath.Join(dir, a.name+".yaml")
-	check(os.WriteFile(path, []byte(fmt.Sprintf(config, a.port, strings.Join(hosts, ", "), a.codec == "og")), 0o644))
+	check(os.WriteFile(path, []byte(fmt.Sprintf(config, a.port, strings.Join(hosts, ", "), a.codec == "og", windows, runtimeGuards)), 0o644))
 	a.cmd = exec.Command(a.binary, "-c", path, "--concurrency", "1", "--base-id", strconv.Itoa(4100+id),
 		"-l", "info")
 	log, err := os.Create(filepath.Join(dir, a.name+".log"))
@@ -178,27 +130,13 @@ func (a *arm) start(upstream []int, dir string, id int) {
 	}
 }
 
-// cpu returns the total and the user CPU time of the process from ps, which has a resolution of
-// 10 ms.
-func (a *arm) cpu() (float64, float64) {
-	out, err := exec.Command("ps", "-o", "time=,utime=", "-p", strconv.Itoa(a.cmd.Process.Pid)).Output()
-	check(err)
-	var seconds [2]float64
-	for i, field := range strings.Fields(string(out)) {
-		for _, part := range strings.Split(field, ":") {
-			v, err := strconv.ParseFloat(part, 64)
-			check(err)
-			seconds[i] = seconds[i]*60 + v
-		}
-	}
-	return seconds[0], seconds[1]
-}
+// cpu returns the total and the user CPU time of the process in seconds.
+func (a *arm) cpu() (float64, float64) { return cpuTime(a.cmd.Process.Pid) }
 
+// load sends the requests of a scenario from a fixed number of workers and checks every response.
 func (a *arm) load(s scenario, requests int) {
 	var next atomic.Int64
 	var wg sync.WaitGroup
-	body := bytes.Repeat([]byte("q"), s.reqBody)
-	url := fmt.Sprintf("http://127.0.0.1:%d%s", a.port, s.path)
 	for w := 0; w < connections*perConn; w++ {
 		wg.Add(1)
 		go func(client *http.Client) {
@@ -208,35 +146,36 @@ func (a *arm) load(s scenario, requests int) {
 				if n > int64(requests) {
 					return
 				}
-				method := "GET"
-				var reader io.Reader
-				if s.reqBody > 0 {
-					method = "POST"
-					reader = bytes.NewReader(body)
-				}
-				req, err := http.NewRequest(method, fmt.Sprintf("%s?item=%d&region=us-east-1", url, n), reader)
-				check(err)
-				id := fmt.Sprintf("%016x", uint64(n)*0x9E3779B97F4A7C15)
-				req.Header.Set("content-type", "application/grpc")
-				req.Header.Set("te", "trailers")
-				req.Header.Set("traceparent", "00-"+id+id+"-00f067aa0ba902b7-01")
-				req.Header.Set("x-client-id", id)
-				req.Header.Set("authorization", "Bearer eyJhbGciOiJSUzI1NiIsImtpZCI6IjEifQ.eyJzdWIiOiJzcGlmZmUifQ.c2ln")
-				resp, err := client.Do(req)
-				check(err)
-				got, err := io.Copy(io.Discard, resp.Body)
-				check(err)
-				resp.Body.Close()
-				if resp.StatusCode != 200 || got != s.respSize {
-					panic(fmt.Sprintf("%s: status %d, %d bytes", a.name, resp.StatusCode, got))
-				}
-				if s.name == "unary" && resp.Trailer.Get("grpc-status") != "0" {
-					panic(a.name + ": trailers missing")
-				}
+				check(s.pick(uint64(n)).do(client, a.port, uint64(n)))
 			}
 		}(a.clients[w%connections])
 	}
 	wg.Wait()
+}
+
+// latency sends requests at a fixed rate regardless of the responses and returns the median and the
+// 90th percentile in microseconds.
+func (a *arm) latency(s scenario, qps int, duration time.Duration) (float64, float64) {
+	total := int(duration.Seconds() * float64(qps))
+	samples := make([]float64, total)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := 0; i < total; i++ {
+		due := start.Add(time.Duration(float64(i) / float64(qps) * float64(time.Second)))
+		if wait := time.Until(due); wait > 0 {
+			time.Sleep(wait)
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sent := time.Now()
+			check(s.pick(uint64(i)).do(a.clients[i%connections], a.port, uint64(i)))
+			samples[i] = float64(time.Since(sent).Microseconds())
+		}(i)
+	}
+	wg.Wait()
+	sort.Float64s(samples)
+	return samples[total/2], samples[total*9/10]
 }
 
 func median(x []float64) float64 {
@@ -259,10 +198,62 @@ func interval(x []float64) (float64, float64) {
 	return m[100], m[3899]
 }
 
+func reportLatency(arms []*arm, s scenario, qps, reps int) {
+	p50 := map[string][]float64{}
+	p90 := map[string][]float64{}
+	for _, a := range arms {
+		a.latency(s, qps, time.Second)
+	}
+	for r := 0; r < reps; r++ {
+		for i := range arms {
+			a := arms[(i+r)%len(arms)]
+			m, n := a.latency(s, qps, 2*time.Second)
+			p50[a.name] = append(p50[a.name], m)
+			p90[a.name] = append(p90[a.name], n)
+		}
+	}
+	for _, q := range []struct {
+		name string
+		data map[string][]float64
+	}{{"p50", p50}, {"p90", p90}} {
+		base := q.data[arms[0].name]
+		fmt.Printf("%-13s %5d qps %s  %s %6.0f us", s.name, qps, q.name, arms[0].name, median(base))
+		for _, a := range arms[1:] {
+			ratios := make([]float64, len(base))
+			for i, v := range q.data[a.name] {
+				ratios[i] = (v/base[i] - 1) * 100
+			}
+			lo, hi := interval(ratios)
+			fmt.Printf("  | %s %+.1f%% [%+.1f,%+.1f]", a.name, median(ratios), lo, hi)
+		}
+		fmt.Println()
+	}
+}
+
 func main() {
 	reps := flag.Int("reps", 9, "paired repetitions")
 	out := flag.String("out", "", "write raw per-request microseconds as JSON")
+	only := flag.String("only", "", "comma-separated scenarios, all by default")
+	qps := flag.String("latency", "", "comma-separated rates; measure latency instead of CPU time")
+	verifyOnly := flag.Bool("verify", false, "replay known oghttp2 issues instead of measuring")
+	disable := flag.String("disable", "", "comma-separated runtime guards to turn off")
 	flag.Parse()
+	for _, guard := range strings.Split(*disable, ",") {
+		if guard != "" {
+			runtimeGuards += fmt.Sprintf("      envoy.reloadable_features.%s: false\n", guard)
+		}
+	}
+	if *only != "" {
+		var selected []scenario
+		for _, name := range strings.Split(*only, ",") {
+			for _, s := range scenarios {
+				if s.name == name {
+					selected = append(selected, s)
+				}
+			}
+		}
+		scenarios = selected
+	}
 	dir, err := os.MkdirTemp("", "oghttp2-e2e")
 	check(err)
 	upstream := startUpstream()
@@ -273,12 +264,50 @@ func main() {
 			a.cmd.Wait()
 		}
 	}()
+	windows := ""
+	if *verifyOnly {
+		windows = ", initial_stream_window_size: 65535, initial_connection_window_size: 65535" +
+			// nghttp2 closes connections that reset too many streams, which the soak does on purpose.
+			", stream_reset_burst: 1000000, stream_reset_rate: 1000000"
+	}
 	for i, spec := range flag.Args() {
 		name, rest, _ := strings.Cut(spec, "=")
 		sep := strings.LastIndex(rest, ":")
 		a := &arm{name: name, binary: rest[:sep], codec: rest[sep+1:]}
-		a.start(upstream, dir, i)
+		a.start(upstream, dir, i, windows)
 		arms = append(arms, a)
+	}
+	if *verifyOnly {
+		reports := make([]string, len(arms))
+		var failed atomic.Bool
+		var wg sync.WaitGroup
+		for i, a := range arms {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				report, ok := verify(a)
+				reports[i] = report
+				if !ok {
+					failed.Store(true)
+				}
+			}()
+		}
+		wg.Wait()
+		fmt.Print(strings.Join(reports, ""))
+		if failed.Load() {
+			fmt.Println("VERIFICATION FAILED")
+		}
+		return
+	}
+	if *qps != "" {
+		for _, s := range scenarios {
+			for _, rate := range strings.Split(*qps, ",") {
+				r, err := strconv.Atoi(rate)
+				check(err)
+				reportLatency(arms, s, r, *reps)
+			}
+		}
+		return
 	}
 	results := map[string]map[string][]float64{}
 	user := map[string]map[string][]float64{}
@@ -311,7 +340,7 @@ func main() {
 		fmt.Println(title)
 		for _, s := range scenarios {
 			base := data[s.name][arms[0].name]
-			fmt.Printf("  %-9s %s %8.2f us/req", s.name, arms[0].name, median(base))
+			fmt.Printf("  %-13s %s %8.2f us/req", s.name, arms[0].name, median(base))
 			for _, a := range arms[1:] {
 				ratios := make([]float64, len(base))
 				for i, v := range data[s.name][a.name] {
@@ -327,7 +356,7 @@ func main() {
 	report("user", user)
 	fmt.Println("busy (CPU time / wall time, percent)")
 	for _, s := range scenarios {
-		fmt.Printf("  %-9s", s.name)
+		fmt.Printf("  %-13s", s.name)
 		for _, a := range arms {
 			fmt.Printf("  %s %.0f", a.name, median(busy[s.name][a.name]))
 		}

@@ -1,0 +1,15 @@
+user+system
+  headers   base_ng    16.00 us/req  | base_ng2 +0.0% [-0.0,+0.0]  | new_ng -1.0% [-2.1,+0.0]
+  unary     base_ng    22.60 us/req  | base_ng2 +0.0% [-0.0,+0.9]  | new_ng -0.9% [-1.8,-0.0]
+  stream    base_ng    96.67 us/req  | base_ng2 +0.0% [+0.0,+0.9]  | new_ng -0.9% [-1.7,-0.9]
+  download  base_ng   420.00 us/req  | base_ng2 -0.8% [-0.8,+0.0]  | new_ng -0.8% [-1.6,+0.0]
+user
+  headers   base_ng    14.33 us/req  | base_ng2 +0.0% [-1.1,+1.1]  | new_ng -1.2% [-2.3,-0.0]
+  unary     base_ng    20.00 us/req  | base_ng2 +0.0% [-1.0,+1.0]  | new_ng -1.0% [-2.0,-0.0]
+  stream    base_ng    85.00 us/req  | base_ng2 +1.0% [+0.0,+1.0]  | new_ng -1.0% [-1.0,+0.0]
+  download  base_ng   163.33 us/req  | base_ng2 -2.0% [-2.0,+0.0]  | new_ng -2.0% [-2.0,-2.0]
+busy (CPU time / wall time, percent)
+  headers    base_ng 97  base_ng2 97  new_ng 97
+  unary      base_ng 97  base_ng2 97  new_ng 97
+  stream     base_ng 98  base_ng2 98  new_ng 98
+  download   base_ng 99  base_ng2 99  new_ng 99

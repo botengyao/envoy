@@ -1,0 +1,6 @@
+user+system
+  issue_40070   base_ng    42.30 us/req  | base_og +1.6% [+1.0,+2.3]  | new_og -5.0% [-6.7,-3.5]
+user
+  issue_40070   base_ng    37.05 us/req  | base_og +2.1% [+1.6,+3.0]  | new_og -5.9% [-7.1,-4.4]
+busy (CPU time / wall time, percent)
+  issue_40070    base_ng 100  base_og 100  new_og 99

@@ -1,0 +1,33 @@
+user+system
+  headers       base_ng    16.34 us/req  | base_og +9.4% [+7.5,+10.3]  | new_og -8.0% [-8.3,-6.3]  | new_ng -0.6% [-2.7,-0.3]
+  unary         base_ng    23.66 us/req  | base_og +7.1% [+6.1,+7.6]  | new_og -7.1% [-9.4,-3.2]  | new_ng -0.4% [-3.1,+0.4]
+  issue_40070   base_ng    48.13 us/req  | base_og -0.4% [-6.6,+2.3]  | new_og -4.1% [-6.3,+3.3]  | new_ng +0.1% [-1.1,+0.9]
+  many_headers  base_ng   106.98 us/req  | base_og +7.5% [+6.9,+8.2]  | new_og -8.2% [-8.8,-7.7]  | new_ng -3.6% [-4.0,-3.2]
+  browser       base_ng    32.55 us/req  | base_og +10.6% [+9.0,+11.5]  | new_og -1.7% [-4.6,-0.9]  | new_ng -0.3% [-3.4,+1.2]
+  server_stream base_ng    98.93 us/req  | base_og +6.1% [+5.0,+6.7]  | new_og -6.8% [-7.9,-6.4]  | new_ng -1.3% [-2.0,-0.1]
+  client_stream base_ng   249.68 us/req  | base_og -0.2% [-0.8,+2.6]  | new_og +0.6% [-1.3,+1.5]  | new_ng +0.1% [-1.3,+2.3]
+  download      base_ng   426.56 us/req  | base_og +0.6% [-2.0,+1.1]  | new_og -2.7% [-5.0,-1.7]  | new_ng -1.2% [-1.9,-0.2]
+  upload        base_ng   399.80 us/req  | base_og -1.2% [-3.2,+2.7]  | new_og -4.6% [-6.0,-3.0]  | new_ng -1.7% [-3.3,-0.2]
+  mixed         base_ng    51.09 us/req  | base_og +5.7% [+5.4,+6.4]  | new_og -5.1% [-5.6,-3.9]  | new_ng -1.0% [-2.8,-0.1]
+user
+  headers       base_ng    14.77 us/req  | base_og +10.6% [+8.4,+11.4]  | new_og -8.3% [-9.3,-6.9]  | new_ng -1.0% [-2.3,+0.0]
+  unary         base_ng    20.92 us/req  | base_og +8.5% [+7.0,+9.2]  | new_og -7.5% [-10.7,-3.7]  | new_ng -0.1% [-3.7,+1.0]
+  issue_40070   base_ng    42.41 us/req  | base_og +0.1% [-7.7,+2.6]  | new_og -5.3% [-6.7,+3.3]  | new_ng -0.1% [-1.6,+0.5]
+  many_headers  base_ng   102.72 us/req  | base_og +7.8% [+7.4,+8.2]  | new_og -8.4% [-9.1,-8.0]  | new_ng -3.7% [-4.1,-3.2]
+  browser       base_ng    24.21 us/req  | base_og +13.6% [+11.1,+14.8]  | new_og -4.6% [-5.6,-3.5]  | new_ng -0.4% [-2.9,+1.8]
+  server_stream base_ng    87.11 us/req  | base_og +7.5% [+6.4,+7.7]  | new_og -7.6% [-8.6,-7.1]  | new_ng -1.2% [-2.7,-0.6]
+  client_stream base_ng   110.98 us/req  | base_og +7.0% [+6.1,+8.5]  | new_og -6.1% [-8.0,-4.2]  | new_ng -0.5% [-1.6,+0.1]
+  download      base_ng   162.97 us/req  | base_og +2.3% [+1.0,+4.8]  | new_og -5.8% [-7.5,-4.3]  | new_ng -2.8% [-4.4,-1.4]
+  upload        base_ng   146.91 us/req  | base_og +2.6% [+1.4,+4.5]  | new_og -8.8% [-10.4,-7.1]  | new_ng -2.7% [-4.2,-1.5]
+  mixed         base_ng    39.22 us/req  | base_og +7.5% [+7.2,+8.4]  | new_og -7.0% [-7.6,-6.2]  | new_ng -2.1% [-3.6,-0.8]
+busy (CPU time / wall time, percent)
+  headers        base_ng 98  base_og 98  new_og 97  new_ng 97
+  unary          base_ng 97  base_og 97  new_og 97  new_ng 97
+  issue_40070    base_ng 98  base_og 98  new_og 98  new_ng 98
+  many_headers   base_ng 100  base_og 100  new_og 100  new_ng 100
+  browser        base_ng 98  base_og 98  new_og 98  new_ng 98
+  server_stream  base_ng 98  base_og 98  new_og 98  new_ng 98
+  client_stream  base_ng 89  base_og 88  new_og 90  new_ng 96
+  download       base_ng 99  base_og 99  new_og 99  new_ng 99
+  upload         base_ng 99  base_og 99  new_og 99  new_ng 99
+  mixed          base_ng 98  base_og 98  new_og 98  new_ng 98
