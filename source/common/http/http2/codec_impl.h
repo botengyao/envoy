@@ -329,7 +329,7 @@ protected:
 
     StreamImpl* base() { return this; }
     void resetStreamWorker(StreamResetReason reason);
-    static std::vector<http2::adapter::Header> buildHeaders(const HeaderMap& headers);
+    std::vector<http2::adapter::Header> buildHeaders(const HeaderMap& headers) const;
     virtual Status onBeginHeaders() PURE;
     virtual void advanceHeadersState() PURE;
     virtual HeadersState headersState() const PURE;

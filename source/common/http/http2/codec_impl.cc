@@ -339,8 +339,10 @@ void ConnectionImpl::ServerStreamImpl::destroy() {
   StreamImpl::destroy();
 }
 
-http2::adapter::HeaderRep getRep(const HeaderString& str) {
-  if (str.isReference()) {
+// nghttp2 refers to views until the header block has been sent, so they are limited to static data.
+// oghttp2 copies the whole header list on submission.
+http2::adapter::HeaderRep getRep(const HeaderString& str, bool adapter_copies_views) {
+  if (adapter_copies_views || str.isReference()) {
     return str.getStringView();
   } else {
     return std::string(str.getStringView());
@@ -348,11 +350,13 @@ http2::adapter::HeaderRep getRep(const HeaderString& str) {
 }
 
 std::vector<http2::adapter::Header>
-ConnectionImpl::StreamImpl::buildHeaders(const HeaderMap& headers) {
+ConnectionImpl::StreamImpl::buildHeaders(const HeaderMap& headers) const {
   std::vector<http2::adapter::Header> out;
   out.reserve(headers.size());
-  headers.iterate([&out](const HeaderEntry& header) -> HeaderMap::Iterate {
-    out.push_back({getRep(header.key()), getRep(header.value())});
+  const bool adapter_copies_views = parent_.use_oghttp2_library_;
+  headers.iterate([&out, adapter_copies_views](const HeaderEntry& header) -> HeaderMap::Iterate {
+    out.emplace_back(getRep(header.key(), adapter_copies_views),
+                     getRep(header.value(), adapter_copies_views));
     return HeaderMap::Iterate::Continue;
   });
   return out;
