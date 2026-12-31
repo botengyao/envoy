@@ -1,5 +1,5 @@
-// Compares the CPU cost of the HTTP/2 codec on top of nghttp2 and oghttp2. Every benchmark takes the
-// library as its first argument: 0 is nghttp2 and 1 is oghttp2.
+// Compares the CPU cost of the HTTP/2 codec on top of nghttp2 and oghttp2. Every benchmark takes
+// the library as its first argument: 0 is nghttp2 and 1 is oghttp2.
 
 #include <memory>
 #include <string>
@@ -225,7 +225,8 @@ private:
 // Values that change on every request defeat the HPACK dynamic table, as ids and paths do in
 // production.
 std::string uniqueId(uint64_t n) {
-  return absl::StrCat("7f3d9b1c-52ae-4c0e-9d41-", absl::Hex(n * 0x9E3779B97F4A7C15, absl::kZeroPad16));
+  return absl::StrCat("7f3d9b1c-52ae-4c0e-9d41-",
+                      absl::Hex(n * 0x9E3779B97F4A7C15, absl::kZeroPad16));
 }
 
 RequestHeaderMapPtr requestHeaders(uint64_t n) {
