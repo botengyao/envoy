@@ -68,6 +68,7 @@ envoy_cc_test(
     srcs = ["scaled_range_timer_manager_impl_test.cc"],
     deps = [
         "//source/common/event:scaled_range_timer_manager_lib",
+        "//test/mocks/event:event_mocks",
         "//test/mocks/event:wrapped_dispatcher",
         "//test/test_common:simulated_time_system_lib",
     ],
