@@ -266,6 +266,14 @@ public:
   virtual void addViaMove(HeaderString&& key, HeaderString&& value) PURE;
 
   /**
+   * Same as addViaMove() for codecs that have the header in a buffer which they do not own. Saves
+   * the temporary strings.
+   * @param key supplies the header key, which MUST be lower case.
+   * @param value supplies the header value.
+   */
+  virtual void addViaCopy(absl::string_view key, absl::string_view value) PURE;
+
+  /**
    * Add a reference header to the map. Both key and value MUST point to data that will live beyond
    * the lifetime of any request/response using the string (since a codec may optimize for zero
    * copy). The key will not be copied and a best effort will be made not to

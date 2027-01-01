@@ -104,6 +104,16 @@ HeaderMapImpl::HeaderEntryImpl::HeaderEntryImpl(const LowerCaseString& key, Head
 HeaderMapImpl::HeaderEntryImpl::HeaderEntryImpl(HeaderString&& key, HeaderString&& value)
     : key_(std::move(key)), value_(std::move(value)) {}
 
+HeaderMapImpl::HeaderEntryImpl::HeaderEntryImpl(const LowerCaseString& key, absl::string_view value)
+    : key_(key) {
+  value_.setCopy(value);
+}
+
+HeaderMapImpl::HeaderEntryImpl::HeaderEntryImpl(absl::string_view key, absl::string_view value) {
+  key_.setCopy(key);
+  value_.setCopy(value);
+}
+
 void HeaderMapImpl::HeaderEntryImpl::value(absl::string_view value) { value_.setCopy(value); }
 
 void HeaderMapImpl::HeaderEntryImpl::value(uint64_t value) { value_.setInteger(value); }
@@ -236,10 +246,7 @@ void HeaderMapImpl::insertByKey(HeaderString&& key, HeaderString&& value) {
     if (*lookup.value().entry_ == nullptr) {
       maybeCreateInline(lookup.value().entry_, *lookup.value().key_, std::move(value));
     } else {
-      const auto delimiter = delimiterByHeader(*lookup.value().key_);
-      const uint64_t added_size =
-          appendToHeader((*lookup.value().entry_)->value(), value.getStringView(), delimiter);
-      addSize(added_size);
+      appendToInline(*lookup, value.getStringView());
       value.clear();
     }
   } else {
@@ -249,8 +256,29 @@ void HeaderMapImpl::insertByKey(HeaderString&& key, HeaderString&& value) {
   }
 }
 
+void HeaderMapImpl::appendToInline(const StaticLookupResponse& lookup, absl::string_view value) {
+  const auto delimiter = delimiterByHeader(*lookup.key_);
+  addSize(appendToHeader((*lookup.entry_)->value(), value, delimiter));
+}
+
 void HeaderMapImpl::addViaMove(HeaderString&& key, HeaderString&& value) {
   insertByKey(std::move(key), std::move(value));
+}
+
+void HeaderMapImpl::addViaCopy(absl::string_view key, absl::string_view value) {
+  const std::optional<StaticLookupResponse> lookup = staticLookup(key);
+  if (!lookup.has_value()) {
+    addSize(key.size() + value.size());
+    HeaderNode i = headers_.insert(key, value);
+    i->entry_ = i;
+  } else if (*lookup->entry_ != nullptr) {
+    appendToInline(*lookup, value);
+  } else {
+    addSize(lookup->key_->get().size() + value.size());
+    HeaderNode i = headers_.insert(*lookup->key_, value);
+    i->entry_ = i;
+    *lookup->entry_ = &*i;
+  }
 }
 
 void HeaderMapImpl::addReference(const LowerCaseString& key, absl::string_view value) {

@@ -1108,6 +1108,10 @@ public:
     header_map_->addViaMove(std::move(key), std::move(value));
     header_map_->verifyByteSizeInternalForTest();
   }
+  void addViaCopy(absl::string_view key, absl::string_view value) override {
+    header_map_->addViaCopy(key, value);
+    header_map_->verifyByteSizeInternalForTest();
+  }
   void addReference(const LowerCaseString& key, absl::string_view value) override {
     header_map_->addReference(key, value);
     header_map_->verifyByteSizeInternalForTest();
