@@ -24,6 +24,20 @@ envoy_cc_test(
     ]),
 )
 
+envoy_cc_test(
+    name = "oghttp2_immediate_send_test",
+    srcs = envoy_select_enable_http3(["oghttp2_immediate_send_test.cc"]),
+    copts = quiche_copts,
+    tags = ["quiche"],
+    deps = envoy_select_enable_http3([
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+        "@quiche//:http2_adapter_oghttp2_adapter",
+        "@quiche//:http2_adapter_recording_http2_visitor",
+        "@quiche//:http2_adapter_test_frame_sequence",
+    ]),
+)
+
 # QUICHE test sources compiled under Envoy's real envoy_cc_test macro, which
 # injects the correct test main, PCH, sanitizer configuration, and gmock
 # strictness settings. The test sources are exposed as filegroups in

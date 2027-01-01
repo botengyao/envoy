@@ -1,8 +1,135 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+index bfaa788..6b48a9b 100755
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -411,7 +411,6 @@ quiche_cc_library(
+         ":http2_core_framer_lib",
+         ":http2_core_http2_deframer_lib",
+         ":http2_core_http2_trace_logging_lib",
+-        ":http2_core_priority_write_scheduler_lib",
+         ":http2_core_protocol_lib",
+         ":http2_header_byte_listener_interface_lib",
+         ":http2_no_op_headers_handler_lib",
+@@ -901,6 +900,7 @@ quiche_cc_library(
+     deps = [
+         ":http2_decoder_decode_buffer_lib",
+         ":http2_decoder_decode_status_lib",
++        ":http2_hpack_huffman_hpack_huffman_decoder_lib",
+         ":http2_hpack_decoder_hpack_block_decoder_lib",
+         ":http2_hpack_decoder_hpack_decoder_listener_lib",
+         ":http2_hpack_decoder_hpack_decoder_state_lib",
+@@ -1072,6 +1072,7 @@ quiche_cc_library(
+     hdrs = ["quiche/http2/hpack/huffman/hpack_huffman_decoder.h"],
+     copts = quiche_copts,
+     deps = [
++        ":http2_hpack_huffman_huffman_spec_tables_lib",
+         ":quiche_common_endian_lib",
+         ":quiche_common_platform",
+     ],
+@@ -1233,6 +1234,7 @@ quiche_cc_library(
+         "quiche/http2/hpack/hpack_header_table.cc",
+         "quiche/http2/hpack/hpack_output_stream.cc",
+         "quiche/http2/hpack/hpack_static_table.cc",
++        "quiche/http2/hpack/hpack_string_ring.cc",
+     ],
+     hdrs = [
+         "quiche/http2/hpack/hpack_constants.h",
+@@ -1241,6 +1243,7 @@ quiche_cc_library(
+         "quiche/http2/hpack/hpack_header_table.h",
+         "quiche/http2/hpack/hpack_output_stream.h",
+         "quiche/http2/hpack/hpack_static_table.h",
++        "quiche/http2/hpack/hpack_string_ring.h",
+     ],
+     copts = quiche_copts,
+     deps = [
+@@ -1249,7 +1252,6 @@ quiche_cc_library(
+         ":quiche_common_callbacks",
+         ":quiche_common_circular_deque_lib",
+         ":quiche_common_platform",
+-        "@abseil-cpp//absl/container:chunked_queue",
+     ],
+ )
+ 
 diff --git a/quiche/http2/adapter/header_validator.cc b/quiche/http2/adapter/header_validator.cc
-index 41cdff8..012fc65 100644
+index 41cdff8..95a6195 100644
 --- a/quiche/http2/adapter/header_validator.cc
 +++ b/quiche/http2/adapter/header_validator.cc
-@@ -72,6 +72,34 @@ bool IsValidMethod(absl::string_view method) {
+@@ -2,7 +2,9 @@
+ 
+ #include <array>
+ #include <bitset>
++#include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <string>
+ 
+ #include "absl/strings/ascii.h"
+@@ -61,6 +63,64 @@ bool AllCharsInMap(absl::string_view str, const CharMap& map) {
+   return true;
+ }
+ 
++constexpr uint64_t RepeatByte(uint8_t byte) {
++  return 0x0101010101010101ULL * byte;
++}
++
++// Sets the high bit of every byte of the result for which the same byte of
++// `chars` is in [low, high]. All characters must be ASCII, otherwise the result
++// is only meaningful up to the first one that is not.
++constexpr uint64_t CharsInRange(uint64_t chars, uint8_t low, uint8_t high) {
++  constexpr uint64_t kHighBits = RepeatByte(0x80);
++  return ((chars | kHighBits) - RepeatByte(low)) &
++         ((RepeatByte(high) | kHighBits) - chars);
++}
++
++struct CommonHeaderNameChars {
++  static bool Contain(uint64_t chars) {
++    constexpr uint64_t kHighBits = RepeatByte(0x80);
++    const uint64_t common = CharsInRange(chars, 'a', 'z') |
++                            CharsInRange(chars, '0', '9') |
++                            CharsInRange(chars, '-', '-');
++    return (common & ~chars & kHighBits) == kHighBits;
++  }
++};
++
++struct CommonHeaderValueChars {
++  static bool Contain(uint64_t chars) {
++    constexpr uint64_t kHighBits = RepeatByte(0x80);
++    return (CharsInRange(chars, ' ', '~') & ~chars & kHighBits) == kHighBits;
++  }
++};
++
++// Returns true if `Chars` contains all characters of `str`, which it checks
++// eight at a time. Always returns false for less than four characters.
++template <typename Chars>
++bool OnlyHas(absl::string_view str) {
++  const char* const data = str.data();
++  const size_t size = str.size();
++  uint64_t chars;
++  if (size >= sizeof(chars)) {
++    for (size_t i = 0; i < size - sizeof(chars); i += sizeof(chars)) {
++      std::memcpy(&chars, data + i, sizeof(chars));
++      if (!Chars::Contain(chars)) {
++        return false;
++      }
++    }
++    // Overlaps with the previous characters unless the size is a multiple of 8.
++    std::memcpy(&chars, data + size - sizeof(chars), sizeof(chars));
++    return Chars::Contain(chars);
++  }
++  if (size >= sizeof(uint32_t)) {
++    uint32_t first;
++    uint32_t last;
++    std::memcpy(&first, data, sizeof(first));
++    std::memcpy(&last, data + size - sizeof(last), sizeof(last));
++    return Chars::Contain(uint64_t{first} << 32 | last);
++  }
++  return false;
++}
++
+ bool IsValidStatus(absl::string_view status) {
+   static constexpr CharMap valid_chars =
+       BuildValidCharMap(kHttp2StatusValueAllowedChars);
+@@ -72,12 +132,40 @@ bool IsValidMethod(absl::string_view method) {
    return AllCharsInMap(method, valid_chars);
  }
  
@@ -37,7 +164,15 @@ index 41cdff8..012fc65 100644
  }  // namespace
  
  void HeaderValidator::StartHeaderBlock() {
-@@ -139,7 +167,7 @@ HeaderValidator::HeaderStatus HeaderValidator::ValidateSingleHeader(
+   HeaderValidatorBase::StartHeaderBlock();
+-  pseudo_headers_.reset();
+-  pseudo_header_state_.reset();
++  pseudo_headers_ = {};
++  pseudo_header_state_ = {};
+   authority_.clear();
+ }
+ 
+@@ -139,7 +227,7 @@ HeaderValidator::HeaderStatus HeaderValidator::ValidateSingleHeader(
          if (!IsValidPath(value, allow_fragment_in_path_)) {
            return HEADER_FIELD_INVALID;
          }
@@ -46,7 +181,7 @@ index 41cdff8..012fc65 100644
          // Tab and space are not valid path characters.
          return HEADER_FIELD_INVALID;
        }
-@@ -206,9 +234,7 @@ HeaderValidator::HeaderStatus HeaderValidator::ValidateSingleHeader(
+@@ -206,9 +294,7 @@ HeaderValidator::HeaderStatus HeaderValidator::ValidateSingleHeader(
        }
      } else if (key == "te" && value != "trailers") {
        return HEADER_FIELD_INVALID;
@@ -57,11 +192,146 @@ index 41cdff8..012fc65 100644
        return HEADER_FIELD_INVALID;
      }
    }
+@@ -234,6 +320,10 @@ bool HeaderValidator::FinishHeaderBlock(HeaderType type) {
+ }
+ 
+ bool HeaderValidator::IsValidHeaderName(absl::string_view name) {
++  // Nearly all header names.
++  if (OnlyHas<CommonHeaderNameChars>(name)) {
++    return true;
++  }
+   static constexpr CharMap valid_chars =
+       BuildValidCharMap(kHttp2HeaderNameAllowedChars);
+   return AllCharsInMap(name, valid_chars);
+@@ -241,6 +331,10 @@ bool HeaderValidator::IsValidHeaderName(absl::string_view name) {
+ 
+ bool HeaderValidator::IsValidHeaderValue(absl::string_view value,
+                                          ObsTextOption option) {
++  // Nearly all header values. The loops below are faster for long ones.
++  if (value.size() <= 32 && OnlyHas<CommonHeaderValueChars>(value)) {
++    return true;
++  }
+   return option == ObsTextOption::kAllow
+              ? IsValidHeaderValueWithObsText(value)
+              : IsValidHeaderValueWithoutObsText(value);
+diff --git a/quiche/http2/adapter/http2_adapter.h b/quiche/http2/adapter/http2_adapter.h
+index 82a9171..6387eaf 100644
+--- a/quiche/http2/adapter/http2_adapter.h
++++ b/quiche/http2/adapter/http2_adapter.h
+@@ -161,6 +161,47 @@ class QUICHE_EXPORT Http2Adapter {
+   // the stream was successfully resumed.
+   virtual bool ResumeStream(Http2StreamId stream_id) = 0;
+ 
++  // The methods below write a frame before they return, without copying the
++  // headers and without asking the visitor for data. They fail without any side
++  // effect if something else has to be written first, if flow control does not
++  // allow it or if the implementation does not support it. Callers then have to
++  // use the methods above. In any case they have to call Send() afterwards, as
++  // visitors may have queued other frames during the call.
++
++  // A header field whose strings only have to be valid during the call.
++  using HeaderView = std::pair<absl::string_view, absl::string_view>;
++
++  // Returns true on success. Sets `stream_id` before it writes the frame, as
++  // visitors may use the stream during the call.
++  virtual bool SendRequest(absl::Span<const HeaderView> /*headers*/,
++                           bool /*end_stream*/, void* /*user_data*/,
++                           Http2StreamId& /*stream_id*/) {
++    return false;
++  }
++
++  // Returns true on success.
++  virtual bool SendResponse(Http2StreamId /*stream_id*/,
++                            absl::Span<const HeaderView> /*headers*/,
++                            bool /*end_stream*/) {
++    return false;
++  }
++
++  // Returns true on success. Fails if the stream still has data to send.
++  virtual bool SendTrailer(Http2StreamId /*stream_id*/,
++                           absl::Span<const HeaderView> /*trailers*/) {
++    return false;
++  }
++
++  // Sends a single DATA frame with at most `available` bytes, for which it calls
++  // SendDataFrame() of the visitor. The frame ends the stream if `end_stream` is
++  // true and it has all of the available bytes. Returns the size of the payload,
++  // or a negative value on failure. Fails unless the stream is deferred, i.e.
++  // waits for ResumeStream().
++  virtual int64_t SendData(Http2StreamId /*stream_id*/, size_t /*available*/,
++                           bool /*end_stream*/) {
++    return -1;
++  }
++
+   // Called to communicate that a frame on a stream will not be sent.
+   // TODO(birenroy): remove when removing support for nghttp2.
+   virtual void FrameNotSent(Http2StreamId /*stream_id*/,
+diff --git a/quiche/http2/adapter/oghttp2_adapter.cc b/quiche/http2/adapter/oghttp2_adapter.cc
+index aafafa5..5a9ad71 100644
+--- a/quiche/http2/adapter/oghttp2_adapter.cc
++++ b/quiche/http2/adapter/oghttp2_adapter.cc
+@@ -168,6 +168,28 @@ bool OgHttp2Adapter::ResumeStream(Http2StreamId stream_id) {
+   return session_.ResumeStream(stream_id);
+ }
+ 
++bool OgHttp2Adapter::SendRequest(absl::Span<const HeaderView> headers,
++                                 bool end_stream, void* user_data,
++                                 Http2StreamId& stream_id) {
++  return session_.SendRequest(headers, end_stream, user_data, stream_id);
++}
++
++bool OgHttp2Adapter::SendResponse(Http2StreamId stream_id,
++                                  absl::Span<const HeaderView> headers,
++                                  bool end_stream) {
++  return session_.SendResponse(stream_id, headers, end_stream);
++}
++
++bool OgHttp2Adapter::SendTrailer(Http2StreamId stream_id,
++                                 absl::Span<const HeaderView> trailers) {
++  return session_.SendTrailer(stream_id, trailers);
++}
++
++int64_t OgHttp2Adapter::SendData(Http2StreamId stream_id, size_t available,
++                                 bool end_stream) {
++  return session_.SendData(stream_id, available, end_stream);
++}
++
+ OgHttp2Adapter::OgHttp2Adapter(Http2VisitorInterface& visitor, Options options)
+     : Http2Adapter(visitor), session_(visitor, std::move(options)) {}
+ 
+diff --git a/quiche/http2/adapter/oghttp2_adapter.h b/quiche/http2/adapter/oghttp2_adapter.h
+index 6671b47..bc052ef 100644
+--- a/quiche/http2/adapter/oghttp2_adapter.h
++++ b/quiche/http2/adapter/oghttp2_adapter.h
+@@ -68,6 +68,15 @@ class QUICHE_EXPORT OgHttp2Adapter : public Http2Adapter {
+   void SetStreamUserData(Http2StreamId stream_id, void* user_data) override;
+   void* GetStreamUserData(Http2StreamId stream_id) override;
+   bool ResumeStream(Http2StreamId stream_id) override;
++  bool SendRequest(absl::Span<const HeaderView> headers, bool end_stream,
++                   void* user_data, Http2StreamId& stream_id) override;
++  bool SendResponse(Http2StreamId stream_id,
++                    absl::Span<const HeaderView> headers,
++                    bool end_stream) override;
++  bool SendTrailer(Http2StreamId stream_id,
++                   absl::Span<const HeaderView> trailers) override;
++  int64_t SendData(Http2StreamId stream_id, size_t available,
++                   bool end_stream) override;
+ 
+  private:
+   OgHttp2Adapter(Http2VisitorInterface& visitor, Options options);
 diff --git a/quiche/http2/adapter/oghttp2_session.cc b/quiche/http2/adapter/oghttp2_session.cc
-index 499b8df..bae646c 100644
+index 499b8df..7729838 100644
 --- a/quiche/http2/adapter/oghttp2_session.cc
 +++ b/quiche/http2/adapter/oghttp2_session.cc
-@@ -132,6 +132,13 @@ class FrameAttributeCollector : public spdy::SpdyFrameVisitor {
+@@ -1,6 +1,7 @@
+ #include "quiche/http2/adapter/oghttp2_session.h"
+ 
+ #include <algorithm>
++#include <iterator>
+ #include <cstddef>
+ #include <cstdint>
+ #include <limits>
+@@ -132,6 +133,13 @@ class FrameAttributeCollector : public spdy::SpdyFrameVisitor {
        const spdy::SpdyPriorityUpdateIR& /*priority_update*/) override {}
    void VisitAcceptCh(const spdy::SpdyAcceptChIR& /*accept_ch*/) override {}
  
@@ -75,7 +345,7 @@ index 499b8df..bae646c 100644
    uint32_t stream_id() { return stream_id_; }
    uint32_t error_code() { return error_code_; }
    uint8_t frame_type() { return frame_type_; }
-@@ -144,6 +151,44 @@ class FrameAttributeCollector : public spdy::SpdyFrameVisitor {
+@@ -144,6 +152,44 @@ class FrameAttributeCollector : public spdy::SpdyFrameVisitor {
    uint8_t flags_ = 0;
  };
  
@@ -120,7 +390,7 @@ index 499b8df..bae646c 100644
  absl::string_view TracePerspectiveAsString(Perspective p) {
    switch (p) {
      case Perspective::kClient:
-@@ -398,19 +443,14 @@ struct OgHttp2Session::ProcessBytesResultVisitor {
+@@ -398,19 +444,14 @@ struct OgHttp2Session::ProcessBytesResultVisitor {
  OgHttp2Session::OgHttp2Session(Http2VisitorInterface& visitor, Options options)
      : visitor_(visitor),
        options_(options),
@@ -143,7 +413,7 @@ index 499b8df..bae646c 100644
        framer_(TranslateCompressionOption(options.compression_option)),
        headers_handler_(*this, visitor),
        noop_headers_handler_(/*listener=*/nullptr),
-@@ -423,7 +463,11 @@ OgHttp2Session::OgHttp2Session(Http2VisitorInterface& visitor, Options options)
+@@ -423,7 +464,11 @@ OgHttp2Session::OgHttp2Session(Http2VisitorInterface& visitor, Options options)
            /*update_window_on_notify=*/false),
        max_outbound_concurrent_streams_(
            options.remote_max_concurrent_streams.value_or(100u)) {
@@ -156,6 +426,21 @@ index 499b8df..bae646c 100644
    if (options_.max_header_list_bytes.has_value()) {
      // Limit buffering of encoded HPACK data to 2x the decoded limit.
      decoder_.GetHpackDecoder().set_max_decode_buffer_size_bytes(
+@@ -475,12 +520,11 @@ void* OgHttp2Session::GetStreamUserData(Http2StreamId stream_id) {
+ 
+ bool OgHttp2Session::ResumeStream(Http2StreamId stream_id) {
+   auto it = stream_map_.find(stream_id);
+-  if (it == stream_map_.end() || !HasMoreData(it->second) ||
+-      !write_scheduler_.StreamRegistered(stream_id)) {
++  if (it == stream_map_.end() || !HasMoreData(it->second)) {
+     return false;
+   }
+   it->second.data_deferred = false;
+-  write_scheduler_.MarkStreamReady(stream_id, /*add_to_front=*/false);
++  MarkStreamReady(stream_id, it->second);
+   return true;
+ }
+ 
 @@ -616,6 +660,12 @@ void OgHttp2Session::StartGracefulShutdown() {
  }
  
@@ -169,7 +454,100 @@ index 499b8df..bae646c 100644
    if (queued_immediate_goaway_) {
      // Do not allow additional frames to be enqueued after the GOAWAY.
      return;
-@@ -750,8 +800,14 @@ OgHttp2Session::SendResult OgHttp2Session::SendQueuedFrames() {
+@@ -648,10 +698,7 @@ void OgHttp2Session::EnqueueFrame(std::unique_ptr<spdy::SpdyFrameIR> frame) {
+         *reinterpret_cast<spdy::SpdySettingsIR*>(frame.get()));
+   }
+   if (frame->stream_id() != 0) {
+-    auto result = queued_frames_.insert({frame->stream_id(), 1});
+-    if (!result.second) {
+-      ++(result.first->second);
+-    }
++    IncrementQueuedFrameCount(frame->stream_id());
+   }
+   frames_.push_back(std::move(frame));
+ }
+@@ -670,6 +717,9 @@ int OgHttp2Session::Send() {
+   }
+ 
+   MaybeSetupPreface(/*sending_outbound_settings=*/false);
++  if (!want_write()) {
++    return 0;
++  }
+ 
+   SendResult continue_writing = SendQueuedFrames();
+   if (queued_immediate_goaway_) {
+@@ -705,7 +755,28 @@ int OgHttp2Session::InterpretSendResult(SendResult result) {
+ 
+ bool OgHttp2Session::HasReadyStream() const {
+   return !trailers_ready_.empty() ||
+-         (write_scheduler_.HasReadyStreams() && connection_send_window_ > 0);
++         (!ready_streams_.empty() && connection_send_window_ > 0);
++}
++
++void OgHttp2Session::MarkStreamReady(Http2StreamId stream_id,
++                                     StreamState& state) {
++  if (!state.ready) {
++    state.ready = true;
++    ready_streams_.push_back(stream_id);
++  }
++}
++
++void OgHttp2Session::MarkStreamNotReady(Http2StreamId stream_id,
++                                        StreamState& state) {
++  if (state.ready) {
++    state.ready = false;
++    // Shifts the streams behind this one. The container cannot erase an element
++    // in the middle.
++    const auto last =
++        std::remove(ready_streams_.begin(), ready_streams_.end(), stream_id);
++    QUICHE_DCHECK(std::next(last) == ready_streams_.end());
++    ready_streams_.pop_back();
++  }
+ }
+ 
+ Http2StreamId OgHttp2Session::GetNextReadyStream() {
+@@ -713,15 +784,28 @@ Http2StreamId OgHttp2Session::GetNextReadyStream() {
+   if (!trailers_ready_.empty()) {
+     const Http2StreamId stream_id = *trailers_ready_.begin();
+     // WriteForStream() will re-mark the stream as ready, if necessary.
+-    write_scheduler_.MarkStreamNotReady(stream_id);
++    if (auto it = stream_map_.find(stream_id); it != stream_map_.end()) {
++      MarkStreamNotReady(stream_id, it->second);
++    }
+     trailers_ready_.erase(trailers_ready_.begin());
+     return stream_id;
+   }
+-  return write_scheduler_.PopNextReadyStream();
++  const Http2StreamId stream_id = ready_streams_.front();
++  ready_streams_.pop_front();
++  if (auto it = stream_map_.find(stream_id); it != stream_map_.end()) {
++    it->second.ready = false;
++  }
++  return stream_id;
+ }
+ 
+ OgHttp2Session::SendResult OgHttp2Session::MaybeSendBufferedData() {
+   int64_t result = std::numeric_limits<int64_t>::max();
++  while (result > 0 && !unsent_preface_.empty()) {
++    result = visitor_.OnReadyToSend(unsent_preface_);
++    if (result > 0) {
++      unsent_preface_.remove_prefix(result);
++    }
++  }
+   while (result > 0 && !buffered_data_.Empty()) {
+     result = visitor_.OnReadyToSend(buffered_data_.GetPrefix());
+     if (result > 0) {
+@@ -733,8 +817,7 @@ OgHttp2Session::SendResult OgHttp2Session::MaybeSendBufferedData() {
+                         ConnectionError::kSendError);
+     return SendResult::SEND_ERROR;
+   }
+-  return buffered_data_.Empty() ? SendResult::SEND_OK
+-                                : SendResult::SEND_BLOCKED;
++  return HasBufferedData() ? SendResult::SEND_BLOCKED : SendResult::SEND_OK;
+ }
+ 
+ OgHttp2Session::SendResult OgHttp2Session::SendQueuedFrames() {
+@@ -750,14 +833,19 @@ OgHttp2Session::SendResult OgHttp2Session::SendQueuedFrames() {
        frames_.pop_front();
        continue;
      }
@@ -185,7 +563,14 @@ index 499b8df..bae646c 100644
  
      // DATA frames should never be queued.
      QUICHE_DCHECK_NE(c.frame_type(), 0);
-@@ -776,12 +832,25 @@ OgHttp2Session::SendResult OgHttp2Session::SendQueuedFrames() {
+ 
+-    const bool stream_reset =
+-        c.stream_id() != 0 && streams_reset_.count(c.stream_id()) > 0;
++    const bool stream_reset = c.stream_id() != 0 && IsStreamReset(c.stream_id());
+     if (stream_reset &&
+         c.frame_type() != static_cast<uint8_t>(FrameType::RST_STREAM)) {
+       // The stream has been reset, so any other remaining frames can be
+@@ -776,12 +864,25 @@ OgHttp2Session::SendResult OgHttp2Session::SendQueuedFrames() {
      }
      // Frames can't accurately report their own length; the actual serialized
      // length must be used instead.
@@ -214,7 +599,7 @@ index 499b8df..bae646c 100644
      if (result < 0) {
        LatchErrorAndNotify(Http2ErrorCode::INTERNAL_ERROR,
                            ConnectionError::kSendError);
-@@ -802,7 +871,7 @@ OgHttp2Session::SendResult OgHttp2Session::SendQueuedFrames() {
+@@ -802,7 +903,7 @@ OgHttp2Session::SendResult OgHttp2Session::SendQueuedFrames() {
        }
        if (static_cast<size_t>(result) < frame.size()) {
          // The frame was partially written, so the rest must be buffered.
@@ -223,7 +608,29 @@ index 499b8df..bae646c 100644
          return SendResult::SEND_BLOCKED;
        }
      }
-@@ -923,16 +992,20 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
+@@ -845,10 +946,7 @@ bool OgHttp2Session::AfterFrameSent(uint8_t frame_type_int, uint32_t stream_id,
+     // send a RST_STREAM NO_ERROR. See RFC 7540 Section 8.1.
+     frames_.push_front(std::make_unique<spdy::SpdyRstStreamIR>(
+         stream_id, spdy::SpdyErrorCode::ERROR_CODE_NO_ERROR));
+-    auto queued_result = queued_frames_.insert({stream_id, 1});
+-    if (!queued_result.second) {
+-      ++(queued_result.first->second);
+-    }
++    IncrementQueuedFrameCount(stream_id);
+     it->second.half_closed_remote = true;
+   }
+ 
+@@ -865,8 +963,7 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
+     return SendResult::SEND_OK;
+   }
+   StreamState& state = it->second;
+-  auto reset_it = streams_reset_.find(stream_id);
+-  if (reset_it != streams_reset_.end()) {
++  if (IsStreamReset(stream_id)) {
+     // The stream has been reset; there's no point in sending DATA or trailing
+     // HEADERS.
+     AbandonData(state);
+@@ -923,16 +1020,20 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
        break;
      }
      if (info.payload_length > 0 || info.end_stream) {
@@ -253,7 +660,16 @@ index 499b8df..bae646c 100644
        if (!success) {
          connection_can_write = SendResult::SEND_BLOCKED;
          break;
-@@ -1084,10 +1157,10 @@ int32_t OgHttp2Session::SubmitRequest(absl::Span<const Header> headers,
+@@ -985,7 +1086,7 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
+   const bool stream_exists = stream_map_.contains(stream_id);
+   if (stream_exists && !state.data_deferred && state.send_window > 0 &&
+       HasMoreData(state)) {
+-    write_scheduler_.MarkStreamReady(stream_id, false);
++    MarkStreamReady(stream_id, state);
+   }
+   if (wrote_data) {
+     if (connection_send_window_ <= 0) {
+@@ -1084,10 +1185,10 @@ int32_t OgHttp2Session::SubmitRequest(absl::Span<const Header> headers,
      // pending streams.
      pending_streams_.insert(
          {stream_id,
@@ -266,16 +682,19 @@ index 499b8df..bae646c 100644
    }
    return stream_id;
  }
-@@ -1105,7 +1178,7 @@ int OgHttp2Session::SubmitResponse(Http2StreamId stream_id,
+@@ -1103,9 +1204,9 @@ int OgHttp2Session::SubmitResponse(Http2StreamId stream_id,
+   }
+   if (!end_stream) {
      iter->second.check_visitor_for_body = true;
-     write_scheduler_.MarkStreamReady(stream_id, false);
+-    write_scheduler_.MarkStreamReady(stream_id, false);
++    MarkStreamReady(stream_id, iter->second);
    }
 -  SendHeaders(stream_id, ToHeaderBlock(headers), end_stream);
 +  SendHeaders(stream_id, HeaderFields(headers), end_stream);
    return 0;
  }
  
-@@ -1129,11 +1202,10 @@ int OgHttp2Session::SubmitTrailer(Http2StreamId stream_id,
+@@ -1129,16 +1230,171 @@ int OgHttp2Session::SubmitTrailer(Http2StreamId stream_id,
    }
    if (!HasMoreData(state)) {
      // Enqueue trailers immediately.
@@ -289,7 +708,287 @@ index 499b8df..bae646c 100644
      trailers_ready_.insert(stream_id);
    }
    return 0;
-@@ -1915,21 +1987,16 @@ void OgHttp2Session::SendWindowUpdate(Http2StreamId stream_id,
+ }
+ 
++bool OgHttp2Session::CanSendImmediately() const {
++  return frames_.empty() && ready_streams_.empty() && trailers_ready_.empty() &&
++         !HasBufferedData() && queued_preface_ && !sending_ &&
++         !latched_error_ && !fatal_send_error_ && !received_goaway_ &&
++         !queued_immediate_goaway_ && pending_streams_.empty() &&
++         goaway_rejected_streams_.empty() && !debug_trace_enabled_;
++}
++
++void OgHttp2Session::SendHeadersImmediately(
++    Http2StreamId stream_id, StreamState& state,
++    absl::Span<const HeaderFields::Field> headers, bool end_stream) {
++  sending_ = true;
++  auto cleanup = absl::MakeCleanup([this]() { sending_ = false; });
++
++  state.half_closed_local = end_stream;
++  // Balances AfterFrameSent(). The callbacks below may invalidate `state`.
++  ++state.queued_frames;
++  const std::string frame =
++      framer_.SerializeHeaders(stream_id, end_stream, headers);
++  const uint8_t type = static_cast<uint8_t>(FrameType::HEADERS);
++  const uint8_t flags = END_HEADERS_FLAG | (end_stream ? END_STREAM_FLAG : 0);
++  const size_t payload_length = frame.size() - spdy::kFrameHeaderSize;
++  visitor_.OnBeforeFrameSent(type, stream_id, payload_length, flags);
++  const int64_t result = visitor_.OnReadyToSend(frame);
++  if (result < 0) {
++    fatal_send_error_ = true;
++    LatchErrorAndNotify(Http2ErrorCode::INTERNAL_ERROR,
++                        ConnectionError::kSendError);
++    return;
++  }
++  if (static_cast<size_t>(result) < frame.size()) {
++    buffered_data_.Append(absl::string_view(frame).substr(result));
++  }
++  if (!AfterFrameSent(type, stream_id, payload_length, flags,
++                      /*error_code=*/0)) {
++    fatal_send_error_ = true;
++    LatchErrorAndNotify(Http2ErrorCode::INTERNAL_ERROR,
++                        ConnectionError::kSendError);
++  }
++}
++
++bool OgHttp2Session::SendRequest(absl::Span<const HeaderFields::Field> headers,
++                                 bool end_stream, void* user_data,
++                                 Http2StreamId& stream_id) {
++  // The peer may have sent invalid frames for a stream that does not exist yet.
++  if (!CanSendImmediately() || !CanCreateStream() ||
++      IsStreamReset(next_stream_id_)) {
++    return false;
++  }
++  stream_id = next_stream_id_;
++  next_stream_id_ += 2;
++  StreamState& state = CreateStream(stream_id)->second;
++  state.user_data = user_data;
++  state.check_visitor_for_body = !end_stream;
++  state.data_deferred = !end_stream;
++  for (const auto& [name, value] : headers) {
++    if (name == kHttp2MethodPseudoHeader && value == kHeadValue) {
++      state.sent_head_method = true;
++    }
++  }
++  SendHeadersImmediately(stream_id, state, headers, end_stream);
++  return true;
++}
++
++bool OgHttp2Session::SendResponse(Http2StreamId stream_id,
++                                  absl::Span<const HeaderFields::Field> headers,
++                                  bool end_stream) {
++  auto iter = stream_map_.find(stream_id);
++  if (!CanSendImmediately() || iter == stream_map_.end() ||
++      IsStreamReset(stream_id)) {
++    return false;
++  }
++  StreamState& state = iter->second;
++  if (!end_stream) {
++    state.check_visitor_for_body = true;
++    state.data_deferred = true;
++  }
++  SendHeadersImmediately(stream_id, state, headers, end_stream);
++  return true;
++}
++
++bool OgHttp2Session::SendTrailer(
++    Http2StreamId stream_id, absl::Span<const HeaderFields::Field> trailers) {
++  auto iter = stream_map_.find(stream_id);
++  if (!CanSendImmediately() || iter == stream_map_.end() ||
++      IsStreamReset(stream_id)) {
++    return false;
++  }
++  StreamState& state = iter->second;
++  if (state.half_closed_local || state.trailers != nullptr ||
++      IsReadyToWriteData(state)) {
++    return false;
++  }
++  AbandonData(state);
++  SendHeadersImmediately(stream_id, state, trailers, /*end_stream=*/true);
++  return true;
++}
++
++int64_t OgHttp2Session::SendData(Http2StreamId stream_id, size_t available,
++                                 bool end_stream) {
++  auto iter = stream_map_.find(stream_id);
++  if (!CanSendImmediately() || iter == stream_map_.end() ||
++      IsStreamReset(stream_id)) {
++    return -1;
++  }
++  const int64_t available_window = std::min(
++      {int64_t{connection_send_window_}, int64_t{iter->second.send_window},
++       int64_t{MaxOutboundDataFramePayload()}});
++  if (!HasMoreData(iter->second) || !iter->second.data_deferred ||
++      iter->second.half_closed_local || iter->second.trailers != nullptr ||
++      available_window <= 0) {
++    return -1;
++  }
++  const size_t payload_length =
++      std::min<size_t>(available, static_cast<size_t>(available_window));
++  end_stream = end_stream && payload_length == available;
++
++  sending_ = true;
++  auto cleanup = absl::MakeCleanup([this]() { sending_ = false; });
++  char header[spdy::kFrameHeaderSize];
++  spdy::SpdyFramer::WriteFrameHeader(spdy::SpdyFrameType::DATA,
++                                     end_stream ? END_STREAM_FLAG : 0,
++                                     stream_id, payload_length, header);
++  if (!SendDataFrame(stream_id, absl::string_view(header, sizeof(header)),
++                     payload_length, iter->second)) {
++    return -1;
++  }
++  connection_send_window_ -= payload_length;
++  bool stream_blocked = false;
++  // The visitor may have created or closed streams during the call.
++  iter = stream_map_.find(stream_id);
++  if (iter != stream_map_.end()) {
++    iter->second.send_window -= payload_length;
++    stream_blocked = iter->second.send_window <= 0;
++    if (end_stream) {
++      AbandonData(iter->second);
++      iter->second.half_closed_local = true;
++      MaybeFinWithRstStream(iter);
++    }
++  }
++  if (!AfterFrameSent(/* DATA */ 0, stream_id, payload_length,
++                      end_stream ? END_STREAM_FLAG : 0, /*error_code=*/0)) {
++    fatal_send_error_ = true;
++    LatchErrorAndNotify(Http2ErrorCode::INTERNAL_ERROR,
++                        ConnectionError::kSendError);
++    return payload_length;
++  }
++  if (connection_send_window_ <= 0) {
++    visitor_.OnLocalFlowControlExhausted(0);
++  }
++  if (stream_blocked && stream_map_.contains(stream_id)) {
++    visitor_.OnLocalFlowControlExhausted(stream_id);
++  }
++  return payload_length;
++}
++
+ void OgHttp2Session::SubmitMetadata(Http2StreamId stream_id,
+                                     std::unique_ptr<MetadataSource> source) {
+   SerializeMetadata(stream_id, std::move(source));
+@@ -1183,7 +1439,7 @@ void OgHttp2Session::OnCommonHeader(spdy::SpdyStreamId stream_id, size_t length,
+   current_frame_type_ = type;
+   highest_received_stream_id_ = std::max(static_cast<Http2StreamId>(stream_id),
+                                          highest_received_stream_id_);
+-  if (streams_reset_.contains(stream_id)) {
++  if (IsStreamReset(stream_id)) {
+     return;
+   }
+   const bool result = visitor_.OnFrameHeader(stream_id, length, type, flags);
+@@ -1196,7 +1452,7 @@ void OgHttp2Session::OnCommonHeader(spdy::SpdyStreamId stream_id, size_t length,
+ void OgHttp2Session::OnDataFrameHeader(spdy::SpdyStreamId stream_id,
+                                        size_t length, bool /*fin*/) {
+   auto iter = stream_map_.find(stream_id);
+-  if (iter == stream_map_.end() || streams_reset_.contains(stream_id)) {
++  if (iter == stream_map_.end() || IsStreamReset(stream_id)) {
+     // The stream does not exist; it could be an error or a benign close, e.g.,
+     // getting data for a stream this connection recently closed.
+     if (static_cast<Http2StreamId>(stream_id) > highest_processed_stream_id_) {
+@@ -1268,7 +1524,7 @@ void OgHttp2Session::OnStreamFrameData(spdy::SpdyStreamId stream_id,
+       *iter->second.remaining_content_length -= len;
+     }
+   }
+-  if (streams_reset_.contains(stream_id)) {
++  if (IsStreamReset(stream_id)) {
+     // If the stream was unknown due to a protocol error, the visitor was
+     // informed in OnDataFrameHeader().
+     // Mark the data consumed immediately as we are dropping them. This will
+@@ -1289,7 +1545,7 @@ void OgHttp2Session::OnStreamEnd(spdy::SpdyStreamId stream_id) {
+   auto iter = stream_map_.find(stream_id);
+   if (iter != stream_map_.end()) {
+     iter->second.half_closed_remote = true;
+-    if (streams_reset_.contains(stream_id)) {
++    if (IsStreamReset(stream_id)) {
+       return;
+     }
+ 
+@@ -1307,13 +1563,11 @@ void OgHttp2Session::OnStreamEnd(spdy::SpdyStreamId stream_id) {
+     }
+   }
+ 
+-  auto queued_frames_iter = queued_frames_.find(stream_id);
+-  const bool no_queued_frames = queued_frames_iter == queued_frames_.end() ||
+-                                queued_frames_iter->second == 0;
+-  if (!IsServerSession() && no_queued_frames) {
++  if (!IsServerSession()) {
+     // `iter` could have been invalidated by `visitor_.OnEndStream()`.
+     iter = stream_map_.find(stream_id);
+-    if (iter != stream_map_.end() && iter->second.half_closed_local) {
++    if (iter != stream_map_.end() && iter->second.queued_frames == 0 &&
++        iter->second.half_closed_local) {
+       // From the client's perspective, the stream can be closed if it's already
+       // half_closed_local.
+       CloseStream(stream_id, Http2ErrorCode::HTTP2_NO_ERROR);
+@@ -1344,7 +1598,7 @@ void OgHttp2Session::OnStreamPadding(spdy::SpdyStreamId /*stream_id*/, size_t
+ spdy::SpdyHeadersHandlerInterface* OgHttp2Session::OnHeaderFrameStart(
+     spdy::SpdyStreamId stream_id) {
+   auto it = stream_map_.find(stream_id);
+-  if (it != stream_map_.end() && !streams_reset_.contains(stream_id)) {
++  if (it != stream_map_.end() && !IsStreamReset(stream_id)) {
+     if (it->second.half_closed_remote) {
+       // RFC 9113 Section 5.1: HEADERS on a half-closed (remote) stream is a
+       // stream error of type STREAM_CLOSED.
+@@ -1398,7 +1652,7 @@ void OgHttp2Session::OnRstStream(spdy::SpdyStreamId stream_id,
+                         ConnectionError::kWrongFrameSequence);
+     return;
+   }
+-  if (streams_reset_.contains(stream_id)) {
++  if (IsStreamReset(stream_id)) {
+     return;
+   }
+   visitor_.OnRstStream(stream_id, TranslateErrorCode(error_code));
+@@ -1662,7 +1916,7 @@ void OgHttp2Session::OnWindowUpdate(spdy::SpdyStreamId stream_id,
+       // Do not inform the visitor of a WINDOW_UPDATE for a non-existent stream.
+       return;
+     } else {
+-      if (streams_reset_.contains(stream_id)) {
++      if (IsStreamReset(stream_id)) {
+         return;
+       }
+       if (it->second.send_window > 0 &&
+@@ -1677,7 +1931,7 @@ void OgHttp2Session::OnWindowUpdate(spdy::SpdyStreamId stream_id,
+       if (was_blocked && it->second.send_window > 0) {
+         // The stream was blocked on flow control.
+         QUICHE_VLOG(2) << "Marking stream " << stream_id << " ready to write.";
+-        write_scheduler_.MarkStreamReady(stream_id, false);
++        MarkStreamReady(stream_id, it->second);
+       }
+     }
+   }
+@@ -1718,7 +1972,7 @@ void OgHttp2Session::OnUnknownFrameStart(spdy::SpdyStreamId stream_id,
+                                          size_t length, uint8_t type,
+                                          uint8_t flags) {
+   process_metadata_ = false;
+-  if (streams_reset_.contains(stream_id)) {
++  if (IsStreamReset(stream_id)) {
+     return;
+   }
+   if (type == kMetadataFrameType) {
+@@ -1742,7 +1996,7 @@ void OgHttp2Session::OnUnknownFramePayload(spdy::SpdyStreamId stream_id,
+   if (!process_metadata_) {
+     return;
+   }
+-  if (streams_reset_.contains(stream_id)) {
++  if (IsStreamReset(stream_id)) {
+     return;
+   }
+   if (metadata_length_ > 0) {
+@@ -1813,9 +2067,8 @@ void OgHttp2Session::MaybeSetupPreface(bool sending_outbound_settings) {
+   if (!queued_preface_) {
+     queued_preface_ = true;
+     if (!IsServerSession()) {
+-      buffered_data_.Append(
+-          absl::string_view(spdy::kHttp2ConnectionHeaderPrefix,
+-                            spdy::kHttp2ConnectionHeaderPrefixSize));
++      unsent_preface_ = {spdy::kHttp2ConnectionHeaderPrefix,
++                         spdy::kHttp2ConnectionHeaderPrefixSize};
+     }
+     if (!sending_outbound_settings) {
+       QUICHE_DCHECK(frames_.empty());
+@@ -1915,22 +2168,19 @@ void OgHttp2Session::SendWindowUpdate(Http2StreamId stream_id,
        std::make_unique<spdy::SpdyWindowUpdateIR>(stream_id, update_delta));
  }
  
@@ -311,13 +1010,41 @@ index 499b8df..bae646c 100644
 -      std::make_unique<spdy::SpdyHeadersIR>(stream_id, std::move(trailers));
 -  frame->set_fin(true);
 -  EnqueueFrame(std::move(frame));
+-  trailers_ready_.erase(stream_id);
 +                                  HeaderFields trailers) {
 +  EnqueueFrameInternal(std::make_unique<HeaderFieldsIR>(
 +      stream_id, std::move(trailers), /*fin=*/true));
-   trailers_ready_.erase(stream_id);
++  if (!trailers_ready_.empty()) {
++    trailers_ready_.erase(stream_id);
++  }
  }
  
-@@ -1982,8 +2049,7 @@ OgHttp2Session::StreamStateMap::iterator OgHttp2Session::CreateStream(
+ void OgHttp2Session::MaybeFinWithRstStream(StreamStateMap::iterator iter) {
+@@ -1968,22 +2218,24 @@ OgHttp2Session::StreamStateMap::iterator OgHttp2Session::CreateStream(
+         SendWindowUpdate(stream_id, window_update_delta);
+       };
+   auto [iter, inserted] = stream_map_.try_emplace(
+-      stream_id,
+-      StreamState(initial_stream_receive_window_, initial_stream_send_window_,
+-                  std::move(listener), options_.should_window_update_fn));
++      stream_id, initial_stream_receive_window_, initial_stream_send_window_,
++      std::move(listener), options_.should_window_update_fn);
+   if (inserted) {
+-    // Add the stream to the write scheduler.
+-    const spdy::SpdyPriority priority = 3;
+-    write_scheduler_.RegisterStream(stream_id, priority);
+-
+     highest_processed_stream_id_ =
+         std::max(highest_processed_stream_id_, stream_id);
++    if (!queued_frames_.empty()) {
++      // A client can reset a stream that is still pending.
++      if (auto it = queued_frames_.find(stream_id);
++          it != queued_frames_.end()) {
++        iter->second.queued_frames = it->second;
++        queued_frames_.erase(it);
++      }
++    }
+   }
    return iter;
  }
  
@@ -327,8 +1054,12 @@ index 499b8df..bae646c 100644
                                    void* user_data, bool end_stream) {
    if (received_goaway_) {
      // Do not start new streams after receiving a GOAWAY.
-@@ -1997,7 +2063,7 @@ void OgHttp2Session::StartRequest(Http2StreamId stream_id,
-     write_scheduler_.MarkStreamReady(stream_id, false);
+@@ -1994,10 +2246,10 @@ void OgHttp2Session::StartRequest(Http2StreamId stream_id,
+   auto iter = CreateStream(stream_id);
+   if (!end_stream) {
+     iter->second.check_visitor_for_body = true;
+-    write_scheduler_.MarkStreamReady(stream_id, false);
++    MarkStreamReady(stream_id, iter->second);
    }
    iter->second.user_data = user_data;
 -  for (const auto& [name, value] : headers) {
@@ -336,11 +1067,121 @@ index 499b8df..bae646c 100644
      if (name == kHttp2MethodPseudoHeader && value == kHeadValue) {
        iter->second.sent_head_method = true;
      }
+@@ -2021,26 +2273,30 @@ void OgHttp2Session::CloseStream(Http2StreamId stream_id,
+     latched_error_ = true;
+     decoder_.StopProcessing();
+   }
+-  stream_map_.erase(stream_id);
+-  trailers_ready_.erase(stream_id);
+-  streams_reset_.erase(stream_id);
+-  auto queued_it = queued_frames_.find(stream_id);
+-  if (queued_it != queued_frames_.end()) {
+-    // Remove any queued frames for this stream.
+-    int frames_remaining = queued_it->second;
++  int frames_remaining = 0;
++  if (auto it = stream_map_.find(stream_id); it != stream_map_.end()) {
++    frames_remaining = it->second.queued_frames;
++    MarkStreamNotReady(stream_id, it->second);
++    stream_map_.erase(stream_id);
++  } else if (auto queued_it = queued_frames_.find(stream_id);
++             queued_it != queued_frames_.end()) {
++    frames_remaining = queued_it->second;
+     queued_frames_.erase(queued_it);
+-    for (auto it = frames_.begin();
+-         frames_remaining > 0 && it != frames_.end();) {
+-      if (*it != nullptr &&
+-          static_cast<Http2StreamId>((*it)->stream_id()) == stream_id) {
+-        *it = nullptr;
+-        --frames_remaining;
+-      }
+-      ++it;
+-    }
+   }
+-  if (write_scheduler_.StreamRegistered(stream_id)) {
+-    write_scheduler_.UnregisterStream(stream_id);
++  if (!trailers_ready_.empty()) {
++    trailers_ready_.erase(stream_id);
++  }
++  if (!streams_reset_.empty()) {
++    streams_reset_.erase(stream_id);
++  }
++  // Remove any queued frames for this stream.
++  for (auto it = frames_.begin(); frames_remaining > 0 && it != frames_.end();
++       ++it) {
++    if (*it != nullptr &&
++        static_cast<Http2StreamId>((*it)->stream_id()) == stream_id) {
++      *it = nullptr;
++      --frames_remaining;
++    }
+   }
+ 
+   StartPendingStreams();
+@@ -2087,8 +2343,8 @@ void OgHttp2Session::CloseStreamIfReady(uint8_t /*frame_type*/,
+     return;
+   }
+   const StreamState& state = iter->second;
+-  if (streams_reset_.find(stream_id) != streams_reset_.end() ||
+-      (state.half_closed_local && state.half_closed_remote)) {
++  if ((state.half_closed_local && state.half_closed_remote) ||
++      IsStreamReset(stream_id)) {
+     CloseStream(stream_id, Http2ErrorCode::HTTP2_NO_ERROR);
+   }
+ }
+@@ -2147,20 +2403,35 @@ void OgHttp2Session::MaybeHandleMetadataEndForStream(Http2StreamId stream_id) {
+   }
+ }
+ 
++void OgHttp2Session::IncrementQueuedFrameCount(Http2StreamId stream_id) {
++  if (auto it = stream_map_.find(stream_id); it != stream_map_.end()) {
++    ++it->second.queued_frames;
++  } else {
++    ++queued_frames_[stream_id];
++  }
++}
++
+ void OgHttp2Session::DecrementQueuedFrameCount(uint32_t stream_id,
+                                                uint8_t frame_type) {
++  const int decrement =
++      static_cast<FrameType>(frame_type) != FrameType::DATA ? 1 : 0;
++  if (auto it = stream_map_.find(stream_id); it != stream_map_.end()) {
++    it->second.queued_frames -= decrement;
++    if (it->second.queued_frames == 0) {
++      // TODO(birenroy): Consider passing through `error_code` here.
++      CloseStreamIfReady(frame_type, stream_id);
++    }
++    return;
++  }
+   auto iter = queued_frames_.find(stream_id);
+   if (iter == queued_frames_.end()) {
+     QUICHE_LOG(ERROR) << "Unable to find a queued frame count for stream "
+                       << stream_id;
+     return;
+   }
+-  if (static_cast<FrameType>(frame_type) != FrameType::DATA) {
+-    --iter->second;
+-  }
++  iter->second -= decrement;
+   if (iter->second == 0) {
+-    // TODO(birenroy): Consider passing through `error_code` here.
+-    CloseStreamIfReady(frame_type, stream_id);
++    queued_frames_.erase(iter);
+   }
+ }
+ 
+@@ -2217,7 +2488,7 @@ void OgHttp2Session::UpdateStreamSendWindowSizes(uint32_t new_value) {
+       stream_state.send_window += delta;
+     }
+     if (current_window_size <= 0 && new_window_size > 0) {
+-      write_scheduler_.MarkStreamReady(stream_id, false);
++      MarkStreamReady(stream_id, stream_state);
+     }
+   }
+ }
 diff --git a/quiche/http2/adapter/oghttp2_session.h b/quiche/http2/adapter/oghttp2_session.h
-index 395b92e..bfee85a 100644
+index 395b92e..9780e9b 100644
 --- a/quiche/http2/adapter/oghttp2_session.h
 +++ b/quiche/http2/adapter/oghttp2_session.h
-@@ -21,6 +21,7 @@
+@@ -21,11 +21,11 @@
  #include "quiche/http2/adapter/http2_session.h"
  #include "quiche/http2/adapter/http2_util.h"
  #include "quiche/http2/adapter/http2_visitor_interface.h"
@@ -348,7 +1189,12 @@ index 395b92e..bfee85a 100644
  #include "quiche/http2/adapter/window_manager.h"
  #include "quiche/http2/core/http2_frame_decoder_adapter.h"
  #include "quiche/http2/core/http2_trace_logging.h"
-@@ -111,7 +112,8 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+ #include "quiche/http2/core/no_op_headers_handler.h"
+-#include "quiche/http2/core/priority_write_scheduler.h"
+ #include "quiche/http2/core/spdy_framer.h"
+ #include "quiche/http2/core/spdy_protocol.h"
+ #include "quiche/common/http/http_header_block.h"
+@@ -111,7 +111,8 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
    OgHttp2Session(Http2VisitorInterface& visitor, Options options);
    ~OgHttp2Session() override;
  
@@ -358,7 +1204,33 @@ index 395b92e..bfee85a 100644
    void EnqueueFrame(std::unique_ptr<spdy::SpdyFrameIR> frame);
  
    // Starts a graceful shutdown sequence. No-op if a GOAWAY has already been
-@@ -261,7 +263,7 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+@@ -134,6 +135,16 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+   void SubmitGoAway(Http2StreamId last_accepted_stream_id,
+                     Http2ErrorCode error_code, absl::string_view opaque_data);
+ 
++  // See the methods of Http2Adapter with the same names.
++  bool SendRequest(absl::Span<const HeaderFields::Field> headers,
++                   bool end_stream, void* user_data, Http2StreamId& stream_id);
++  bool SendResponse(Http2StreamId stream_id,
++                    absl::Span<const HeaderFields::Field> headers,
++                    bool end_stream);
++  bool SendTrailer(Http2StreamId stream_id,
++                   absl::Span<const HeaderFields::Field> trailers);
++  int64_t SendData(Http2StreamId stream_id, size_t available, bool end_stream);
++
+   bool IsServerSession() const {
+     return options_.perspective == Perspective::kServer;
+   }
+@@ -186,7 +197,7 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+   }
+   bool want_write() const override {
+     return !fatal_send_error_ &&
+-           (!frames_.empty() || !buffered_data_.Empty() || HasReadyStream() ||
++           (!frames_.empty() || HasBufferedData() || HasReadyStream() ||
+             !goaway_rejected_streams_.empty());
+   }
+   int GetRemoteWindowSize() const override { return connection_send_window_; }
+@@ -261,9 +272,11 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
            send_window(stream_send_window) {}
  
      WindowManager window_manager;
@@ -366,8 +1238,21 @@ index 395b92e..bfee85a 100644
 +    std::unique_ptr<HeaderFields> trailers;
      void* user_data = nullptr;
      int32_t send_window;
++    // The number of frames of this stream in `frames_`.
++    int32_t queued_frames = 0;
      std::optional<HeaderType> received_header_type;
-@@ -334,7 +336,17 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+     std::optional<size_t> remaining_content_length;
+     bool check_visitor_for_body = false;
+@@ -273,6 +286,8 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+     bool data_deferred = false;
+     bool sent_head_method = false;
+     bool can_receive_body = true;
++    // Whether the stream is in `ready_streams_`.
++    bool ready = false;
+   };
+   // Thin wrapper around stream_map_ storage so child CLs can flag-guard
+   // switching the underlying container without touching call sites.
+@@ -334,7 +349,17 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
                          map_);
      }
      iterator find(Http2StreamId id) {
@@ -386,7 +1271,7 @@ index 395b92e..bfee85a 100644
      }
      const_iterator find(Http2StreamId id) const {
        return std::visit(
-@@ -347,10 +359,12 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+@@ -347,10 +372,12 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
        return std::visit([](const auto& m) { return m.size(); }, map_);
      }
      size_t erase(Http2StreamId id) {
@@ -399,7 +1284,7 @@ index 395b92e..bfee85a 100644
        return std::visit(
            [&](auto& m) -> std::pair<iterator, bool> {
              auto [it, inserted] =
-@@ -362,10 +376,16 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+@@ -362,10 +389,16 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
  
     private:
      std::variant<FlatMap> map_;
@@ -417,7 +1302,28 @@ index 395b92e..bfee85a 100644
      void* user_data = nullptr;
      bool end_stream;
    };
-@@ -491,10 +511,12 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+@@ -469,10 +502,20 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+   // Returns true if at least one stream has data or control frames to write.
+   bool HasReadyStream() const;
+ 
++  // Adds the stream to the end of `ready_streams_` unless it is there already.
++  void MarkStreamReady(Http2StreamId stream_id, StreamState& state);
++
++  // Removes the stream from `ready_streams_` if it is there.
++  void MarkStreamNotReady(Http2StreamId stream_id, StreamState& state);
++
+   // Returns the next stream that has something to write. If there are no such
+   // streams, returns zero.
+   Http2StreamId GetNextReadyStream();
+ 
++  bool HasBufferedData() const {
++    return !unsent_preface_.empty() || !buffered_data_.Empty();
++  }
++
+   // Sends the buffered connection preface or serialized frame data, if any.
+   SendResult MaybeSendBufferedData();
+ 
+@@ -491,10 +534,22 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
                           std::unique_ptr<MetadataSource> source);
    void SerializeMetadata(Http2StreamId stream_id);
  
@@ -429,10 +1335,20 @@ index 395b92e..bfee85a 100644
 +  void SendTrailers(Http2StreamId stream_id, HeaderFields trailers);
 +
 +  void EnqueueFrameInternal(std::unique_ptr<spdy::SpdyFrameIR> frame);
++
++  // Returns true if a frame can be written without going through `frames_` or
++  // `ready_streams_`, because nothing is waiting there.
++  bool CanSendImmediately() const;
++
++  // Writes a HEADERS frame for an existing stream. Requires
++  // CanSendImmediately().
++  void SendHeadersImmediately(Http2StreamId stream_id, StreamState& state,
++                              absl::Span<const HeaderFields::Field> headers,
++                              bool end_stream);
  
    // Encapsulates the RST_STREAM NO_ERROR behavior described in RFC 7540
    // Section 8.1.
-@@ -509,7 +531,7 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+@@ -509,7 +564,7 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
  
    // Creates a stream for `stream_id`, stores the `data_source` and `user_data`
    // in the stream state, and sends the `headers`.
@@ -441,7 +1357,22 @@ index 395b92e..bfee85a 100644
                      void* user_data, bool end_stream);
  
    // Sends headers for pending streams as long as the stream limit allows.
-@@ -586,6 +608,9 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+@@ -540,8 +595,14 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+   // Handles the potential end of received metadata for the given `stream_id`.
+   void MaybeHandleMetadataEndForStream(Http2StreamId stream_id);
+ 
++  void IncrementQueuedFrameCount(Http2StreamId stream_id);
+   void DecrementQueuedFrameCount(uint32_t stream_id, uint8_t frame_type);
+ 
++  // Returns true if a RST_STREAM has been queued or received for the stream.
++  bool IsStreamReset(Http2StreamId stream_id) const {
++    return !streams_reset_.empty() && streams_reset_.contains(stream_id);
++  }
++
+   void HandleContentLengthError(Http2StreamId stream_id);
+ 
+   // Invoked when sending a flow control window update to the peer.
+@@ -586,6 +647,9 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
  
    const Options options_;
  
@@ -451,6 +1382,36 @@ index 395b92e..bfee85a 100644
    // Forwards received events to the session if it can accept them.
    EventForwarder event_forwarder_;
  
+@@ -612,13 +676,14 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+   // The queue of outbound frames. May contain nullptr entries for frames that
+   // have been removed from the queue.
+   quiche::QuicheCircularDeque<std::unique_ptr<spdy::SpdyFrameIR>> frames_;
+-  // Buffered data (connection preface, serialized frames) that has not yet been
+-  // sent.
++  // The part of the client connection preface that has not yet been sent.
++  absl::string_view unsent_preface_;
++  // Serialized frames that have not yet been sent, behind `unsent_preface_`.
+   ChunkedBuffer buffered_data_;
+ 
+-  // Maintains the set of streams ready to write data to the peer.
+-  using WriteScheduler = PriorityWriteScheduler<Http2StreamId>;
+-  WriteScheduler write_scheduler_;
++  // The streams that are ready to write data to the peer. All streams have the
++  // same priority.
++  quiche::QuicheCircularDeque<Http2StreamId> ready_streams_;
+ 
+   // Stores the queue of callbacks to invoke upon receiving SETTINGS acks. At
+   // most one callback is invoked for each SETTINGS ack.
+@@ -641,7 +706,8 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
+   // from this set once it is closed.
+   absl::flat_hash_set<Http2StreamId> streams_reset_;
+ 
+-  // The number of frames currently queued per stream.
++  // The number of queued frames of streams that are not in `stream_map_`, such as
++  // the RST_STREAM of a refused stream.
+   absl::flat_hash_map<Http2StreamId, int> queued_frames_;
+   // Includes streams that are currently ready to write trailers.
+   absl::flat_hash_set<Http2StreamId> trailers_ready_;
 diff --git a/quiche/http2/adapter/oghttp2_util.cc b/quiche/http2/adapter/oghttp2_util.cc
 index df0aa8d..d1af025 100644
 --- a/quiche/http2/adapter/oghttp2_util.cc
@@ -692,11 +1653,439 @@ index 391cb17..6351b9f 100644
    // Serializes a PUSH_PROMISE frame. The PUSH_PROMISE frame is used
    // to inform the client that it will be receiving an additional stream
    // in response to the original request. The frame includes synthesized
+diff --git a/quiche/http2/hpack/decoder/hpack_decoder.cc b/quiche/http2/hpack/decoder/hpack_decoder.cc
+index 310e8a7..e1f3849 100644
+--- a/quiche/http2/hpack/decoder/hpack_decoder.cc
++++ b/quiche/http2/hpack/decoder/hpack_decoder.cc
+@@ -4,23 +4,112 @@
+ 
+ #include "quiche/http2/hpack/decoder/hpack_decoder.h"
+ 
++#include <cstdint>
++#include <memory>
++#include <optional>
++
++#include "absl/strings/string_view.h"
+ #include "quiche/http2/decoder/decode_status.h"
++#include "quiche/http2/hpack/huffman/hpack_huffman_decoder.h"
+ #include "quiche/common/platform/api/quiche_flag_utils.h"
+ #include "quiche/common/platform/api/quiche_logging.h"
+ 
+ namespace http2 {
++namespace {
++
++// Reads the parts of an entry that is completely in memory. Every method
++// returns false if the entry ends early or is not valid.
++class WholeEntryReader {
++ public:
++  explicit WholeEntryReader(absl::string_view input)
++      : start_(input.data()), cursor_(start_), end_(start_ + input.size()) {}
++
++  size_t bytes_read() const { return cursor_ - start_; }
++
++  // Reads an integer whose first byte has a prefix of `prefix_bits` bits, see
++  // RFC 7541 section 5.1. Only supports values with up to four bytes.
++  bool ReadVarint(int prefix_bits, uint32_t& value) {
++    if (cursor_ == end_) {
++      return false;
++    }
++    const uint32_t max_prefix = (1u << prefix_bits) - 1;
++    value = static_cast<uint8_t>(*cursor_++) & max_prefix;
++    if (value < max_prefix) {
++      return true;
++    }
++    for (int shift = 0; shift < 21 && cursor_ != end_; shift += 7) {
++      const uint32_t byte = static_cast<uint8_t>(*cursor_++);
++      value += (byte & 0x7f) << shift;
++      if (byte < 0x80) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Reads a string literal, see RFC 7541 section 5.2.
++  bool ReadString(size_t max_size, absl::string_view& str) {
++    const bool huffman_encoded =
++        cursor_ != end_ && (static_cast<uint8_t>(*cursor_) & 0x80) != 0;
++    uint32_t size;
++    if (!ReadVarint(7, size) || size > max_size ||
++        size > static_cast<size_t>(end_ - cursor_)) {
++      return false;
++    }
++    const absl::string_view encoded(cursor_, size);
++    cursor_ += size;
++    if (!huffman_encoded) {
++      str = encoded;
++      return true;
++    }
++    char* const output = Allocate(HpackHuffmanDecoder::MaxDecodedSize(size));
++    const std::optional<size_t> decoded_size =
++        HpackHuffmanDecoder::DecodeAll(encoded, output);
++    if (!decoded_size.has_value()) {
++      return false;
++    }
++    str = absl::string_view(output, *decoded_size);
++    return true;
++  }
++
++ private:
++  // Returns memory that is valid as long as this object.
++  char* Allocate(size_t size) {
++    if (size <= sizeof(buffer_) - buffer_used_) {
++      char* const allocated = buffer_ + buffer_used_;
++      buffer_used_ += size;
++      return allocated;
++    }
++    // An entry has at most two strings.
++    std::unique_ptr<char[]>& large_buffer =
++        large_buffers_[large_buffers_[0] == nullptr ? 0 : 1];
++    large_buffer.reset(new char[size]);
++    return large_buffer.get();
++  }
++
++  const char* const start_;
++  const char* cursor_;
++  const char* const end_;
++  size_t buffer_used_ = 0;
++  std::unique_ptr<char[]> large_buffers_[2];
++  char buffer_[1024];
++};
++
++}  // namespace
+ 
+ HpackDecoder::HpackDecoder(HpackDecoderListener* listener,
+                            size_t max_string_size)
+     : decoder_state_(listener),
+       entry_buffer_(&decoder_state_, max_string_size),
+       block_decoder_(&entry_buffer_),
++      max_string_size_bytes_(max_string_size),
+       error_(HpackDecodingError::kOk) {}
+ 
+ HpackDecoder::~HpackDecoder() = default;
+ 
+ void HpackDecoder::set_max_string_size_bytes(size_t max_string_size_bytes) {
+   entry_buffer_.set_max_string_size_bytes(max_string_size_bytes);
++  max_string_size_bytes_ = max_string_size_bytes;
+ }
+ 
+ void HpackDecoder::ApplyHeaderTableSizeSetting(uint32_t max_header_table_size) {
+@@ -41,6 +130,45 @@ bool HpackDecoder::StartDecodingBlock() {
+   return true;
+ }
+ 
++void HpackDecoder::DecodeWholeEntries(DecodeBuffer* db) {
++  while (db->HasData() && decoder_state_.error() == HpackDecodingError::kOk) {
++    WholeEntryReader reader(absl::string_view(db->cursor(), db->Remaining()));
++    const uint8_t first_byte = static_cast<uint8_t>(*db->cursor());
++    uint32_t index;
++    if ((first_byte & 0x80) != 0) {
++      if (!reader.ReadVarint(7, index)) {
++        return;
++      }
++      db->AdvanceCursor(reader.bytes_read());
++      decoder_state_.OnIndexedHeader(index);
++      continue;
++    }
++
++    HpackEntryType entry_type;
++    int prefix_bits;
++    if ((first_byte & 0x40) != 0) {
++      entry_type = HpackEntryType::kIndexedLiteralHeader;
++      prefix_bits = 6;
++    } else if ((first_byte & 0x20) != 0) {
++      return;  // A dynamic table size update.
++    } else {
++      entry_type = (first_byte & 0x10) != 0
++                       ? HpackEntryType::kNeverIndexedLiteralHeader
++                       : HpackEntryType::kUnindexedLiteralHeader;
++      prefix_bits = 4;
++    }
++    absl::string_view name;
++    absl::string_view value;
++    if (!reader.ReadVarint(prefix_bits, index) ||
++        (index == 0 && !reader.ReadString(max_string_size_bytes_, name)) ||
++        !reader.ReadString(max_string_size_bytes_, value)) {
++      return;
++    }
++    db->AdvanceCursor(reader.bytes_read());
++    decoder_state_.OnLiteral(entry_type, index, name, value);
++  }
++}
++
+ bool HpackDecoder::DecodeFragment(DecodeBuffer* db) {
+   QUICHE_DVLOG(3) << "HpackDecoder::DecodeFragment, error_detected="
+                   << (DetectError() ? "true" : "false")
+@@ -49,7 +177,10 @@ bool HpackDecoder::DecodeFragment(DecodeBuffer* db) {
+     QUICHE_CODE_COUNT_N(decompress_failure_3, 3, 23);
+     return false;
+   }
+-  // Decode contents of db as an HPACK block fragment, forwards the decoded
++  if (block_decoder_.before_entry()) {
++    DecodeWholeEntries(db);
++  }
++  // Decode the rest of db as an HPACK block fragment, forwards the decoded
+   // entries to entry_buffer_, which in turn forwards them to decode_state_,
+   // which finally forwards them to the HpackDecoderListener.
+   DecodeStatus status = block_decoder_.Decode(db);
+diff --git a/quiche/http2/hpack/decoder/hpack_decoder.h b/quiche/http2/hpack/decoder/hpack_decoder.h
+index d231f85..7daef29 100644
+--- a/quiche/http2/hpack/decoder/hpack_decoder.h
++++ b/quiche/http2/hpack/decoder/hpack_decoder.h
+@@ -110,6 +110,12 @@ class QUICHE_EXPORT HpackDecoder {
+   // Reports an error to the listener IF this is the first error detected.
+   void ReportError(HpackDecodingError error);
+ 
++  // Decodes the entries at the start of `db` that are completely in it, without
++  // the state needed to resume in the middle of an entry. Stops in front of an
++  // entry that is incomplete, invalid or unusual. Must be called between
++  // entries.
++  void DecodeWholeEntries(DecodeBuffer* db);
++
+   // The decompressor state, as defined by HPACK (i.e. the static and dynamic
+   // tables).
+   HpackDecoderState decoder_state_;
+@@ -120,6 +126,9 @@ class QUICHE_EXPORT HpackDecoder {
+   // The decoder of HPACK blocks into entry parts, passed to entry_buffer_.
+   HpackBlockDecoder block_decoder_;
+ 
++  // The limit that entry_buffer_ enforces.
++  size_t max_string_size_bytes_;
++
+   // Error code if an error has occurred, HpackDecodingError::kOk otherwise.
+   HpackDecodingError error_;
+ };
+diff --git a/quiche/http2/hpack/decoder/hpack_decoder_state.cc b/quiche/http2/hpack/decoder/hpack_decoder_state.cc
+index 92505cd..3ab01a9 100644
+--- a/quiche/http2/hpack/decoder/hpack_decoder_state.cc
++++ b/quiche/http2/hpack/decoder/hpack_decoder_state.cc
+@@ -5,8 +5,8 @@
+ #include "quiche/http2/hpack/decoder/hpack_decoder_state.h"
+ 
+ #include <string>
+-#include <utility>
+ 
++#include "absl/strings/string_view.h"
+ #include "quiche/http2/core/http2_constants.h"
+ #include "quiche/common/platform/api/quiche_logging.h"
+ 
+@@ -102,23 +102,8 @@ void HpackDecoderState::OnNameIndexAndLiteralValue(
+   QUICHE_DVLOG(2) << "HpackDecoderState::OnNameIndexAndLiteralValue "
+                   << entry_type << ", " << name_index << ", "
+                   << value_buffer->str();
+-  if (error_ != HpackDecodingError::kOk) {
+-    return;
+-  }
+-  if (require_dynamic_table_size_update_) {
+-    ReportError(HpackDecodingError::kMissingDynamicTableSizeUpdate);
+-    return;
+-  }
+-  allow_dynamic_table_size_update_ = false;
+-  const HpackEntry* entry = decoder_tables_.Lookup(name_index);
+-  if (entry != nullptr) {
+-    std::string value(ExtractString(value_buffer));
+-    listener_->OnHeader(entry->name(), value);
+-    if (entry_type == HpackEntryType::kIndexedLiteralHeader) {
+-      decoder_tables_.Insert(std::string(entry->name()), std::move(value));
+-    }
+-  } else {
+-    ReportError(HpackDecodingError::kInvalidNameIndex);
++  if (error_ == HpackDecodingError::kOk) {
++    OnLiteral(entry_type, name_index, /*name=*/{}, ExtractString(value_buffer));
+   }
+ }
+ 
+@@ -127,6 +112,15 @@ void HpackDecoderState::OnLiteralNameAndValue(
+     HpackDecoderStringBuffer* value_buffer) {
+   QUICHE_DVLOG(2) << "HpackDecoderState::OnLiteralNameAndValue " << entry_type
+                   << ", " << name_buffer->str() << ", " << value_buffer->str();
++  if (error_ == HpackDecodingError::kOk) {
++    const std::string name = ExtractString(name_buffer);
++    OnLiteral(entry_type, /*name_index=*/0, name, ExtractString(value_buffer));
++  }
++}
++
++void HpackDecoderState::OnLiteral(HpackEntryType entry_type, size_t name_index,
++                                  absl::string_view name,
++                                  absl::string_view value) {
+   if (error_ != HpackDecodingError::kOk) {
+     return;
+   }
+@@ -135,11 +129,17 @@ void HpackDecoderState::OnLiteralNameAndValue(
+     return;
+   }
+   allow_dynamic_table_size_update_ = false;
+-  std::string name(ExtractString(name_buffer));
+-  std::string value(ExtractString(value_buffer));
++  if (name_index != 0) {
++    const HpackEntry* entry = decoder_tables_.Lookup(name_index);
++    if (entry == nullptr) {
++      ReportError(HpackDecodingError::kInvalidNameIndex);
++      return;
++    }
++    name = entry->name();
++  }
+   listener_->OnHeader(name, value);
+   if (entry_type == HpackEntryType::kIndexedLiteralHeader) {
+-    decoder_tables_.Insert(std::move(name), std::move(value));
++    decoder_tables_.Insert(name, value);
+   }
+ }
+ 
+diff --git a/quiche/http2/hpack/decoder/hpack_decoder_state.h b/quiche/http2/hpack/decoder/hpack_decoder_state.h
+index 32b5c2b..f4f6ac4 100644
+--- a/quiche/http2/hpack/decoder/hpack_decoder_state.h
++++ b/quiche/http2/hpack/decoder/hpack_decoder_state.h
+@@ -78,6 +78,11 @@ class QUICHE_EXPORT HpackDecoderState : public HpackWholeEntryListener {
+   void OnDynamicTableSizeUpdate(size_t size) override;
+   void OnHpackDecodeError(HpackDecodingError error) override;
+ 
++  // Same as the two methods for literals above, for strings that are not in an
++  // HpackDecoderStringBuffer. `name` is ignored unless `name_index` is zero.
++  void OnLiteral(HpackEntryType entry_type, size_t name_index,
++                 absl::string_view name, absl::string_view value);
++
+   // OnHeaderBlockEnd notifies this object that an entire HPACK block has been
+   // decoded, which might have extended into CONTINUATION blocks.
+   void OnHeaderBlockEnd();
+diff --git a/quiche/http2/hpack/decoder/hpack_decoder_tables.cc b/quiche/http2/hpack/decoder/hpack_decoder_tables.cc
+index d07eb4e..f985e83 100644
+--- a/quiche/http2/hpack/decoder/hpack_decoder_tables.cc
++++ b/quiche/http2/hpack/decoder/hpack_decoder_tables.cc
+@@ -4,12 +4,9 @@
+ 
+ #include "quiche/http2/hpack/decoder/hpack_decoder_tables.h"
+ 
+-#include <ostream>
+-#include <string>
+-#include <utility>
+-#include <vector>
++#include <cstddef>
+ 
+-#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
+ #include "quiche/http2/hpack/hpack_constants.h"
+ #include "quiche/http2/hpack/hpack_static_table.h"
+ #include "quiche/http2/hpack/http2_hpack_constants.h"
+@@ -27,12 +24,11 @@ void HpackDecoderDynamicTable::DynamicTableSizeUpdate(size_t size_limit) {
+ 
+ // TODO(jamessynge): Check somewhere before here that names received from the
+ // peer are valid (e.g. are lower-case, no whitespace, etc.).
+-void HpackDecoderDynamicTable::Insert(std::string name, std::string value) {
+-  HpackEntry entry(std::move(name), std::move(value));
+-  size_t entry_size = entry.Size();
++void HpackDecoderDynamicTable::Insert(absl::string_view name,
++                                      absl::string_view value) {
++  const size_t entry_size = HpackEntry::Size(name, value);
+   QUICHE_DVLOG(2) << "InsertEntry of size=" << entry_size
+-                  << "\n     name: " << entry.name()
+-                  << "\n    value: " << entry.value();
++                  << "\n     name: " << name << "\n    value: " << value;
+   if (entry_size > size_limit_) {
+     QUICHE_DVLOG(2) << "InsertEntry: entry larger than table, removing "
+                     << table_.size() << " entries, of total size "
+@@ -43,7 +39,7 @@ void HpackDecoderDynamicTable::Insert(std::string name, std::string value) {
+   }
+   size_t insert_limit = size_limit_ - entry_size;
+   EnsureSizeNoMoreThan(insert_limit);
+-  table_.push_front(std::move(entry));
++  strings_.AddEntry(name, value, table_);
+   current_size_ += entry_size;
+   QUICHE_DVLOG(2) << "InsertEntry: current_size_=" << current_size_;
+   QUICHE_DCHECK_GE(current_size_, entry_size);
+@@ -52,7 +48,7 @@ void HpackDecoderDynamicTable::Insert(std::string name, std::string value) {
+ 
+ const HpackEntry* HpackDecoderDynamicTable::Lookup(size_t index) const {
+   if (index < table_.size()) {
+-    return &table_[index];
++    return &table_[table_.size() - 1 - index];
+   }
+   return nullptr;
+ }
+@@ -71,10 +67,10 @@ void HpackDecoderDynamicTable::RemoveLastEntry() {
+   QUICHE_DCHECK(!table_.empty());
+   if (!table_.empty()) {
+     QUICHE_DVLOG(2) << "RemoveLastEntry current_size_=" << current_size_
+-                    << ", last entry size=" << table_.back().Size();
+-    QUICHE_DCHECK_GE(current_size_, table_.back().Size());
+-    current_size_ -= table_.back().Size();
+-    table_.pop_back();
++                    << ", last entry size=" << table_.front().Size();
++    QUICHE_DCHECK_GE(current_size_, table_.front().Size());
++    current_size_ -= table_.front().Size();
++    table_.pop_front();
+     // Empty IFF current_size_ == 0.
+     QUICHE_DCHECK_EQ(table_.empty(), current_size_ == 0);
+   }
+diff --git a/quiche/http2/hpack/decoder/hpack_decoder_tables.h b/quiche/http2/hpack/decoder/hpack_decoder_tables.h
+index 27f175f..69c3ec3 100644
+--- a/quiche/http2/hpack/decoder/hpack_decoder_tables.h
++++ b/quiche/http2/hpack/decoder/hpack_decoder_tables.h
+@@ -20,12 +20,12 @@
+ 
+ #include <cstdint>
+ #include <iosfwd>
+-#include <string>
+-#include <utility>
+ #include <vector>
+ 
++#include "absl/strings/string_view.h"
+ #include "quiche/http2/core/http2_constants.h"
+ #include "quiche/http2/hpack/hpack_entry.h"
++#include "quiche/http2/hpack/hpack_string_ring.h"
+ #include "quiche/common/platform/api/quiche_export.h"
+ #include "quiche/common/quiche_circular_deque.h"
+ 
+@@ -52,12 +52,13 @@ class QUICHE_EXPORT HpackDecoderDynamicTable {
+   // exceed the acknowledged value of SETTINGS_HEADER_TABLE_SIZE.
+   void DynamicTableSizeUpdate(size_t size_limit);
+ 
+-  // Insert entry if possible.
++  // Insert entry if possible. The strings are copied; `name` may refer to an
++  // entry of this table.
+   // If entry is too large to insert, then dynamic table will be empty.
+-  void Insert(std::string name, std::string value);
++  void Insert(absl::string_view name, absl::string_view value);
+ 
+   // If index is valid, returns a pointer to the entry, otherwise returns
+-  // nullptr.
++  // nullptr. The entry is valid until the next non-const call.
+   const HpackEntry* Lookup(size_t index) const;
+ 
+   size_t size_limit() const { return size_limit_; }
+@@ -72,7 +73,9 @@ class QUICHE_EXPORT HpackDecoderDynamicTable {
+   // Removes the oldest dynamic table entry.
+   void RemoveLastEntry();
+ 
+-  quiche::QuicheCircularDeque<HpackEntry> table_;
++  // The oldest entry is at the front.
++  quiche::QuicheCircularDeque<HpackEntry, /*MinCapacityIncrement=*/16> table_;
++  spdy::HpackStringRing strings_;
+ 
+   // The last received DynamicTableSizeUpdate value, initialized to
+   // SETTINGS_HEADER_TABLE_SIZE.
+@@ -98,12 +101,13 @@ class QUICHE_EXPORT HpackDecoderTables {
+ 
+   // Insert entry if possible.
+   // If entry is too large to insert, then dynamic table will be empty.
+-  void Insert(std::string name, std::string value) {
+-    dynamic_table_.Insert(std::move(name), std::move(value));
++  void Insert(absl::string_view name, absl::string_view value) {
++    dynamic_table_.Insert(name, value);
+   }
+ 
+   // If index is valid, returns a pointer to the entry, otherwise returns
+-  // nullptr.
++  // nullptr. An entry of the dynamic table is valid until the next non-const
++  // call.
+   const HpackEntry* Lookup(size_t index) const;
+ 
+   // The size limit that the peer (the HPACK encoder) has told the decoder it is
 diff --git a/quiche/http2/hpack/hpack_encoder.cc b/quiche/http2/hpack/hpack_encoder.cc
-index b157b72..cf9a1f1 100644
+index b157b72..3269b1b 100644
 --- a/quiche/http2/hpack/hpack_encoder.cc
 +++ b/quiche/http2/hpack/hpack_encoder.cc
-@@ -14,6 +14,7 @@
+@@ -14,10 +14,10 @@
  
  #include "absl/strings/str_split.h"
  #include "absl/strings/string_view.h"
@@ -704,7 +2093,11 @@ index b157b72..cf9a1f1 100644
  #include "quiche/http2/hpack/hpack_constants.h"
  #include "quiche/http2/hpack/hpack_header_table.h"
  #include "quiche/http2/hpack/hpack_output_stream.h"
-@@ -82,6 +83,10 @@ bool DefaultPolicy(absl::string_view name, absl::string_view /* value */) {
+-#include "quiche/http2/hpack/huffman/hpack_huffman_encoder.h"
+ #include "quiche/common/http/http_header_block.h"
+ #include "quiche/common/platform/api/quiche_bug_tracker.h"
+ #include "quiche/common/platform/api/quiche_flag_utils.h"
+@@ -82,6 +82,10 @@ bool DefaultPolicy(absl::string_view name, absl::string_view /* value */) {
    return true;
  }
  
@@ -715,7 +2108,7 @@ index b157b72..cf9a1f1 100644
  }  // namespace
  
  HpackEncoder::HpackEncoder()
-@@ -110,7 +115,7 @@ std::string HpackEncoder::EncodeHeaderBlock(
+@@ -110,7 +114,7 @@ std::string HpackEncoder::EncodeHeaderBlock(
            } else {
              regular_headers.push_back({name, value});
            }
@@ -724,7 +2117,7 @@ index b157b72..cf9a1f1 100644
            pseudo_headers.push_back({name, value});
          } else {
            regular_headers.push_back({name, value});
-@@ -121,6 +126,54 @@ std::string HpackEncoder::EncodeHeaderBlock(
+@@ -121,6 +125,54 @@ std::string HpackEncoder::EncodeHeaderBlock(
    return EncodeRepresentations(&iter);
  }
  
@@ -779,7 +2172,7 @@ index b157b72..cf9a1f1 100644
  void HpackEncoder::ApplyHeaderTableSizeSetting(size_t size_setting) {
    if (size_setting == header_table_.settings_size_bound() &&
        size_setting <= table_size_upper_bound_) {
-@@ -140,26 +193,30 @@ void HpackEncoder::ApplyHeaderTableSizeSetting(size_t size_setting) {
+@@ -140,26 +192,30 @@ void HpackEncoder::ApplyHeaderTableSizeSetting(size_t size_setting) {
  std::string HpackEncoder::EncodeRepresentations(RepresentationIterator* iter) {
    MaybeEmitTableSize();
    while (iter->HasNext()) {
@@ -825,7 +2218,7 @@ index b157b72..cf9a1f1 100644
  void HpackEncoder::SetHeaderTableSizeBound(size_t max_size) {
    table_size_upper_bound_ = max_size;
    enable_dynamic_table_ = (table_size_upper_bound_ != 0);
-@@ -174,38 +231,31 @@ void HpackEncoder::SetHeaderTableSizeBound(size_t max_size) {
+@@ -174,58 +230,47 @@ void HpackEncoder::SetHeaderTableSizeBound(size_t max_size) {
  
  void HpackEncoder::EmitIndex(size_t index) {
    QUICHE_DVLOG(2) << "Emitting index " << index;
@@ -879,25 +2272,36 @@ index b157b72..cf9a1f1 100644
      EmitString(representation.first);
    }
    EmitString(representation.second);
-@@ -217,13 +267,13 @@ void HpackEncoder::EmitString(absl::string_view str) {
-   if (encoded_size < str.size()) {
-     QUICHE_DVLOG(2) << "Emitted Huffman-encoded string of length "
-                     << encoded_size;
+ }
+ 
+ void HpackEncoder::EmitString(absl::string_view str) {
+-  const size_t encoded_size =
+-      enable_huffman_ ? http2::HuffmanSize(str) : str.size();
+-  if (encoded_size < str.size()) {
+-    QUICHE_DVLOG(2) << "Emitted Huffman-encoded string of length "
+-                    << encoded_size;
 -    output_stream_.AppendPrefix(kStringLiteralHuffmanEncoded);
 -    output_stream_.AppendUint32(encoded_size);
-+    output_stream_.AppendPrefixedUint32(kStringLiteralHuffmanEncoded,
-+                                        encoded_size);
-     http2::HuffmanEncode(str, encoded_size, output_stream_.MutableString());
-   } else {
-     QUICHE_DVLOG(2) << "Emitted literal string of length " << str.size();
+-    http2::HuffmanEncode(str, encoded_size, output_stream_.MutableString());
+-  } else {
+-    QUICHE_DVLOG(2) << "Emitted literal string of length " << str.size();
 -    output_stream_.AppendPrefix(kStringLiteralIdentityEncoded);
 -    output_stream_.AppendUint32(str.size());
-+    output_stream_.AppendPrefixedUint32(kStringLiteralIdentityEncoded,
-+                                        str.size());
-     output_stream_.AppendBytes(str);
+-    output_stream_.AppendBytes(str);
++  if (enable_huffman_ &&
++      output_stream_.AppendHuffmanString(kStringLiteralHuffmanEncoded, str)) {
++    QUICHE_DVLOG(2) << "Emitted Huffman-encoded string for " << str.size()
++                    << " bytes";
++    return;
    }
++  QUICHE_DVLOG(2) << "Emitted literal string of length " << str.size();
++  output_stream_.AppendPrefixedUint32(kStringLiteralIdentityEncoded,
++                                      str.size());
++  output_stream_.AppendBytes(str);
  }
-@@ -240,11 +290,11 @@ void HpackEncoder::MaybeEmitTableSize() {
+ 
+ void HpackEncoder::MaybeEmitTableSize() {
+@@ -240,11 +285,11 @@ void HpackEncoder::MaybeEmitTableSize() {
                    << min_table_size_setting_received_
                    << ", table_size_upper_bound_=" << table_size_upper_bound_;
    if (min_table_size_setting_received_ < target_size) {
@@ -913,7 +2317,7 @@ index b157b72..cf9a1f1 100644
    min_table_size_setting_received_ = std::numeric_limits<size_t>::max();
    should_emit_table_size_ = false;
  }
-@@ -327,7 +377,7 @@ HpackEncoder::Encoderator::Encoderator(
+@@ -327,7 +372,7 @@ HpackEncoder::Encoderator::Encoderator(
        } else {
          regular_headers_.push_back({name, value});
        }
@@ -922,7 +2326,7 @@ index b157b72..cf9a1f1 100644
        pseudo_headers_.push_back({name, value});
      } else {
        regular_headers_.push_back({name, value});
-@@ -349,8 +399,7 @@ HpackEncoder::Encoderator::Encoderator(const Representations& representations,
+@@ -349,8 +394,7 @@ HpackEncoder::Encoderator::Encoderator(const Representations& representations,
        } else {
          DecomposeRepresentation(header, &regular_headers_);
        }
@@ -932,7 +2336,7 @@ index b157b72..cf9a1f1 100644
        pseudo_headers_.push_back(header);
      } else {
        regular_headers_.push_back(header);
-@@ -365,26 +414,11 @@ HpackEncoder::Encoderator::Encoderator(const Representations& representations,
+@@ -365,26 +409,11 @@ HpackEncoder::Encoderator::Encoderator(const Representations& representations,
  std::string HpackEncoder::Encoderator::Next(size_t max_encoded_bytes) {
    QUICHE_BUG_IF(spdy_bug_61_1, !has_next_)
        << "Encoderator::Next called with nothing left to encode.";
@@ -1070,35 +2474,195 @@ index 0550c27..59fd891 100644
  TEST_P(HpackEncoderTestWithDefaultStrategy, WithoutCookieCrumbling) {
    EXPECT_EQ(kInitialDynamicTableSize, encoder_.GetDynamicTableSize());
    encoder_.SetHeaderListener(
+diff --git a/quiche/http2/hpack/hpack_entry.cc b/quiche/http2/hpack/hpack_entry.cc
+index 3582734..e4a0912 100644
+--- a/quiche/http2/hpack/hpack_entry.cc
++++ b/quiche/http2/hpack/hpack_entry.cc
+@@ -4,19 +4,33 @@
+ 
+ #include "quiche/http2/hpack/hpack_entry.h"
+ 
++#include <algorithm>
+ #include <cstddef>
++#include <cstdint>
+ #include <string>
+-#include <utility>
+ 
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
+ 
+ namespace spdy {
+ 
+-HpackEntry::HpackEntry(std::string name, std::string value, size_t added_index)
+-    : name_(std::move(name)),
+-      value_(std::move(value)),
+-      added_index_(added_index) {}
++HpackEntry::HpackEntry(absl::string_view name, absl::string_view value)
++    : name_size_(static_cast<uint32_t>(name.size())),
++      value_size_(static_cast<uint32_t>(value.size())),
++      owns_strings_(true) {
++  char* const strings = new char[name.size() + value.size()];
++  std::copy(value.begin(), value.end(),
++            std::copy(name.begin(), name.end(), strings));
++  strings_ = strings;
++}
++
++HpackEntry::HpackEntry(HpackEntry&& other) noexcept
++    : strings_(other.strings_),
++      name_size_(other.name_size_),
++      value_size_(other.value_size_),
++      owns_strings_(other.owns_strings_) {
++  other.owns_strings_ = false;
++}
+ 
+ // static
+ size_t HpackEntry::Size(absl::string_view name, absl::string_view value) {
+@@ -25,7 +39,7 @@ size_t HpackEntry::Size(absl::string_view name, absl::string_view value) {
+ size_t HpackEntry::Size() const { return Size(name(), value()); }
+ 
+ std::string HpackEntry::GetDebugString() const {
+-  return absl::StrCat("{ name: \"", name_, "\", value: \"", value_, "\" }");
++  return absl::StrCat("{ name: \"", name(), "\", value: \"", value(), "\" }");
+ }
+ 
+ }  // namespace spdy
+diff --git a/quiche/http2/hpack/hpack_entry.h b/quiche/http2/hpack/hpack_entry.h
+index b52f19a..9885766 100644
+--- a/quiche/http2/hpack/hpack_entry.h
++++ b/quiche/http2/hpack/hpack_entry.h
+@@ -6,6 +6,7 @@
+ #define QUICHE_HTTP2_HPACK_HPACK_ENTRY_H_
+ 
+ #include <cstddef>
++#include <cstdint>
+ #include <string>
+ #include <utility>
+ 
+@@ -41,14 +42,24 @@ struct QUICHE_EXPORT HpackLookupEntry {
+ // and the header table (3.3.2).
+ class QUICHE_EXPORT HpackEntry {
+  public:
+-  HpackEntry(std::string name, std::string value, size_t added_index = 0);
++  // Longer values are not supported.
++  static constexpr size_t kMaxValueSize = (size_t{1} << 31) - 1;
++
++  // Copies the strings.
++  HpackEntry(absl::string_view name, absl::string_view value);
+ 
+   // Make HpackEntry non-copyable to make sure it is always moved.
+   HpackEntry(const HpackEntry&) = delete;
+   HpackEntry& operator=(const HpackEntry&) = delete;
+ 
+-  HpackEntry(HpackEntry&&) = default;
+-  HpackEntry& operator=(HpackEntry&&) = default;
++  HpackEntry(HpackEntry&& other) noexcept;
++  HpackEntry& operator=(HpackEntry&&) = delete;
++
++  ~HpackEntry() {
++    if (owns_strings_) {
++      delete[] strings_;
++    }
++  }
+ 
+   // Getters for std::string members traditionally return const std::string&.
+   // However, HpackHeaderTable uses string_view as keys in the maps
+@@ -61,10 +72,12 @@ class QUICHE_EXPORT HpackEntry {
+   // immediately goes out of scope and gets destroyed.  While this is quite easy
+   // to avoid, for example, by explicitly specifying type as a template
+   // parameter to make_pair, returning string_view here is less error-prone.
+-  absl::string_view name() const { return name_; }
+-  absl::string_view value() const { return value_; }
+-
+-  size_t added_index() const { return added_index_; }
++  absl::string_view name() const {
++    return absl::string_view(strings_, name_size_);
++  }
++  absl::string_view value() const {
++    return absl::string_view(strings_ + name_size_, value_size_);
++  }
+ 
+   // Returns the size of an entry as defined in 5.1.
+   static size_t Size(absl::string_view name, absl::string_view value);
+@@ -73,9 +86,22 @@ class QUICHE_EXPORT HpackEntry {
+   std::string GetDebugString() const;
+ 
+  private:
+-  std::string name_;
+-  std::string value_;
+-  size_t added_index_;
++  friend class HpackStringRing;
++
++  // Refers to strings of the ring.
++  HpackEntry(const char* strings, size_t name_size, size_t value_size)
++      : strings_(strings),
++        name_size_(static_cast<uint32_t>(name_size)),
++        value_size_(static_cast<uint32_t>(value_size)),
++        owns_strings_(false) {}
++
++  size_t strings_size() const { return size_t{name_size_} + value_size_; }
++
++  // The name, directly followed by the value.
++  const char* strings_;
++  uint32_t name_size_;
++  uint32_t value_size_ : 31;
++  uint32_t owns_strings_ : 1;
+ };
+ 
+ }  // namespace spdy
 diff --git a/quiche/http2/hpack/hpack_header_table.cc b/quiche/http2/hpack/hpack_header_table.cc
-index c0f216e..e283e9d 100644
+index c0f216e..3b27971 100644
 --- a/quiche/http2/hpack/hpack_header_table.cc
 +++ b/quiche/http2/hpack/hpack_header_table.cc
-@@ -5,11 +5,14 @@
+@@ -5,11 +5,15 @@
  #include "quiche/http2/hpack/hpack_header_table.h"
  
  #include <algorithm>
 +#include <array>
  #include <cstddef>
 +#include <cstdint>
++#include <cstring>
  #include <iterator>
- #include <string>
+-#include <string>
++#include <optional>
  #include <utility>
  
 +#include "absl/hash/hash.h"
  #include "absl/strings/string_view.h"
  #include "quiche/http2/hpack/hpack_constants.h"
  #include "quiche/http2/hpack/hpack_entry.h"
-@@ -18,10 +21,64 @@
+@@ -18,10 +22,87 @@
  
  namespace spdy {
  
 +namespace {
 +
-+constexpr size_t kInitialIndexCapacity = 16;
++constexpr size_t kInitialBuckets = 16;
 +
-+size_t HashEntry(size_t name_hash, absl::string_view value) {
-+  return absl::HashOf(name_hash, value);
++template <typename T>
++bool EqualEnds(absl::string_view a, absl::string_view b) {
++  T first[2];
++  T last[2];
++  std::memcpy(&first[0], a.data(), sizeof(T));
++  std::memcpy(&first[1], b.data(), sizeof(T));
++  std::memcpy(&last[0], a.data() + a.size() - sizeof(T), sizeof(T));
++  std::memcpy(&last[1], b.data() + b.size() - sizeof(T), sizeof(T));
++  return ((first[0] ^ first[1]) | (last[0] ^ last[1])) == 0;
++}
++
++// Same as a == b, without a function call for short strings.
++inline bool Equal(absl::string_view a, absl::string_view b) {
++  if (a.size() != b.size()) {
++    return false;
++  }
++  if (a.size() > 2 * sizeof(uint64_t) || a.size() < sizeof(uint32_t)) {
++    return a == b;
++  }
++  return a.size() >= sizeof(uint64_t) ? EqualEnds<uint64_t>(a, b)
++                                      : EqualEnds<uint32_t>(a, b);
++}
++
++uint32_t HashEntry(size_t name_hash, absl::string_view value) {
++  return static_cast<uint32_t>(absl::HashOf(name_hash, value));
 +}
 +
 +// Maps a name to the position of the first static entry with that name. Static
@@ -1127,7 +2691,7 @@ index c0f216e..e283e9d 100644
 +  size_t Find(absl::string_view name, size_t name_hash) const {
 +    for (size_t bucket = name_hash % kBuckets; buckets_[bucket] != kNotFound;
 +         bucket = (bucket + 1) % kBuckets) {
-+      if (entries_[buckets_[bucket]].name() == name) {
++      if (Equal(entries_[buckets_[bucket]].name(), name)) {
 +        return buckets_[bucket];
 +      }
 +    }
@@ -1156,7 +2720,7 @@ index c0f216e..e283e9d 100644
        settings_size_bound_(kDefaultHeaderTableSizeSetting),
        size_(0),
        max_size_(kDefaultHeaderTableSizeSetting),
-@@ -29,40 +86,93 @@ HpackHeaderTable::HpackHeaderTable()
+@@ -29,40 +110,144 @@ HpackHeaderTable::HpackHeaderTable()
  
  HpackHeaderTable::~HpackHeaderTable() = default;
  
@@ -1165,31 +2729,49 @@ index c0f216e..e283e9d 100644
 -    auto it = static_name_index_.find(name);
 -    if (it != static_name_index_.end()) {
 -      return 1 + it->second;
--    }
 +size_t HpackHeaderTable::IndexOf(InsertionNumber number) const {
-+  return dynamic_table_insertions_ - number + 1 + kStaticTableSize;
++  return size_t{last_insertion() - number} + 1 + kStaticTableSize;
 +}
 +
-+HpackHeaderTable::InsertionNumber HpackHeaderTable::FindByName(
++std::optional<HpackHeaderTable::InsertionNumber> HpackHeaderTable::FindByName(
 +    absl::string_view name, size_t name_hash) const {
-+  if (slots_.empty()) {
-+    return 0;
++  if (buckets_.empty()) {
++    return std::nullopt;
++  }
++  InsertionNumber number = buckets_[name_hash & (buckets_.size() - 1)].by_name;
++  while (IsLive(number)) {
++    const DynamicEntry& entry = EntryFor(number);
++    if (Equal(entry.name(), name)) {
++      return number;
+     }
++    number = entry.previous_by_name;
++  }
++  return std::nullopt;
++}
++
++std::optional<HpackHeaderTable::InsertionNumber> HpackHeaderTable::FindByEntry(
++    absl::string_view name, absl::string_view value,
++    uint32_t entry_hash) const {
++  if (buckets_.empty()) {
++    return std::nullopt;
    }
 -  {
 -    auto it = dynamic_name_index_.find(name);
 -    if (it != dynamic_name_index_.end()) {
 -      return dynamic_table_insertions_ - (*it)->added_index() +
 -             kStaticTableSize;
-+  InsertionNumber number = heads_by_name_[name_hash & (slots_.size() - 1)];
++  InsertionNumber number =
++      buckets_[entry_hash & (buckets_.size() - 1)].by_entry;
 +  while (IsLive(number)) {
-+    const IndexSlot& slot = SlotFor(number);
-+    if (slot.name_hash == name_hash && slot.entry->name() == name) {
++    const DynamicEntry& entry = EntryFor(number);
++    if (entry.entry_hash == entry_hash && entry.value() == value &&
++        entry.name() == name) {
 +      return number;
      }
-+    number = slot.previous_by_name;
++    number = entry.previous_by_entry;
    }
 -  return kHpackEntryNotFound;
-+  return 0;
++  return std::nullopt;
  }
  
 -size_t HpackHeaderTable::GetByNameAndValue(absl::string_view name,
@@ -1199,29 +2781,60 @@ index c0f216e..e283e9d 100644
 -    auto it = static_index_.find(query);
 -    if (it != static_index_.end()) {
 -      return 1 + it->second;
-+HpackHeaderTable::InsertionNumber HpackHeaderTable::FindByEntry(
-+    absl::string_view name, absl::string_view value, size_t entry_hash) const {
-+  if (slots_.empty()) {
-+    return 0;
++const HpackEntry* HpackHeaderTable::GetEntry(Position position) const {
++  if (position <= kStaticTableSize) {
++    return position == 0 ? nullptr : &static_entries_[position - 1];
 +  }
-+  InsertionNumber number = heads_by_entry_[entry_hash & (slots_.size() - 1)];
-+  while (IsLive(number)) {
-+    const IndexSlot& slot = SlotFor(number);
-+    if (slot.entry_hash == entry_hash && slot.entry->value() == value &&
-+        slot.entry->name() == name) {
-+      return number;
++  const InsertionNumber number = position - kStaticTableSize;
++  return IsLive(number) ? &EntryFor(number) : nullptr;
++}
++
++HpackHeaderTable::Position& HpackHeaderTable::NextMatch(Position position) {
++  if (position <= kStaticTableSize) {
++    return next_match_after_static_[position %
++                                    std::size(next_match_after_static_)];
++  }
++  return dynamic_entries_[OffsetOf(position - kStaticTableSize)].next_match;
++}
++
++HpackHeaderTable::LookupResult HpackHeaderTable::Lookup(
++    absl::string_view name, absl::string_view value) {
++  const HpackEntry* const expected = GetEntry(expected_match_);
++  if (expected != nullptr && Equal(expected->name(), name) &&
++      Equal(expected->value(), value)) {
++    last_match_ = expected_match_;
++    expected_match_ = NextMatch(last_match_);
++    LookupResult result;
++    result.entry_index =
++        last_match_ <= kStaticTableSize
++            ? last_match_
++            : IndexOf(static_cast<InsertionNumber>(last_match_ -
++                                                   kStaticTableSize));
++    return result;
++  }
++
++  const LookupResult result = Find(name, value);
++  if (result.entry_index != kHpackEntryNotFound) {
++    const Position match =
++        result.entry_index <= kStaticTableSize
++            ? static_cast<Position>(result.entry_index)
++            : static_cast<Position>(last_insertion() + 1 + 2 * kStaticTableSize -
++                                    result.entry_index);
++    if (GetEntry(last_match_) != nullptr) {
++      NextMatch(last_match_) = match;
      }
-+    number = slot.previous_by_entry;
++    last_match_ = match;
++    expected_match_ = NextMatch(match);
    }
 -  {
 -    auto it = dynamic_index_.find(query);
 -    if (it != dynamic_index_.end()) {
 -      return dynamic_table_insertions_ - (*it)->added_index() +
 -             kStaticTableSize;
-+  return 0;
++  return result;
 +}
 +
-+HpackHeaderTable::LookupResult HpackHeaderTable::Lookup(
++HpackHeaderTable::LookupResult HpackHeaderTable::Find(
 +    absl::string_view name, absl::string_view value) const {
 +  LookupResult result;
 +  result.name_hash = absl::HashOf(name);
@@ -1231,7 +2844,7 @@ index c0f216e..e283e9d 100644
 +    result.name_index = 1 + first;
 +    for (size_t i = first;
 +         i < static_entries_.size() && static_entries_[i].name() == name; ++i) {
-+      if (static_entries_[i].value() == value) {
++      if (Equal(static_entries_[i].value(), value)) {
 +        result.entry_index = 1 + i;
 +        return result;
 +      }
@@ -1241,20 +2854,21 @@ index c0f216e..e283e9d 100644
 +
 +  // Most fields either repeat the previous value for the name or have a name
 +  // that is not in the table. Neither case needs the hash of the value.
-+  const InsertionNumber by_name = FindByName(name, result.name_hash);
-+  if (by_name == 0) {
++  const std::optional<InsertionNumber> by_name =
++      FindByName(name, result.name_hash);
++  if (!by_name.has_value()) {
 +    return result;
 +  }
-+  if (SlotFor(by_name).entry->value() == value) {
-+    result.entry_index = IndexOf(by_name);
++  if (Equal(EntryFor(*by_name).value(), value)) {
++    result.entry_index = IndexOf(*by_name);
 +    return result;
 +  }
-+  const InsertionNumber by_entry =
++  const std::optional<InsertionNumber> by_entry =
 +      FindByEntry(name, value, HashEntry(result.name_hash, value));
-+  if (by_entry != 0) {
-+    result.entry_index = IndexOf(by_entry);
++  if (by_entry.has_value()) {
++    result.entry_index = IndexOf(*by_entry);
 +  } else if (result.name_index == kHpackEntryNotFound) {
-+    result.name_index = IndexOf(by_name);
++    result.name_index = IndexOf(*by_name);
 +  }
 +  return result;
 +}
@@ -1265,17 +2879,17 @@ index c0f216e..e283e9d 100644
 +  if (static_position != StaticNameIndex::kNotFound) {
 +    return 1 + static_position;
 +  }
-+  const InsertionNumber number = FindByName(name, name_hash);
-+  return number != 0 ? IndexOf(number) : kHpackEntryNotFound;
++  const std::optional<InsertionNumber> number = FindByName(name, name_hash);
++  return number.has_value() ? IndexOf(*number) : kHpackEntryNotFound;
 +}
 +
 +size_t HpackHeaderTable::GetByNameAndValue(absl::string_view name,
 +                                           absl::string_view value) {
-+  return Lookup(name, value).entry_index;
++  return Find(name, value).entry_index;
  }
  
  void HpackHeaderTable::SetMaxSize(size_t max_size) {
-@@ -114,31 +224,43 @@ void HpackHeaderTable::Evict(size_t count) {
+@@ -114,34 +299,47 @@ void HpackHeaderTable::Evict(size_t count) {
    for (size_t i = 0; i != count; ++i) {
      QUICHE_CHECK(!dynamic_entries_.empty());
  
@@ -1302,52 +2916,62 @@ index c0f216e..e283e9d 100644
 -    dynamic_name_index_.clear();
 +}
 +
-+void HpackHeaderTable::AddToIndex(const HpackEntry* entry, size_t name_hash,
-+                                  size_t entry_hash) {
-+  const InsertionNumber number = entry->added_index() + 1;
-+  const size_t mask = slots_.size() - 1;
-+  InsertionNumber& name_head = heads_by_name_[name_hash & mask];
-+  InsertionNumber& entry_head = heads_by_entry_[entry_hash & mask];
-+  slots_[number & mask] = {entry, name_hash, entry_hash, name_head, entry_head};
-+  name_head = number;
-+  entry_head = number;
++void HpackHeaderTable::Link(DynamicEntry& entry, InsertionNumber number,
++                            size_t name_hash) {
++  // A link must lead to an older entry, as a chain would be endless otherwise.
++  // The number in a bucket that has not been used for 2^32 insertions may be
++  // the one of this entry or of a later one again.
++  const auto live_entries =
++      static_cast<InsertionNumber>(dynamic_entries_.size());
++  const auto link_to = [number, live_entries](InsertionNumber previous) {
++    const InsertionNumber age = number - previous;
++    return age != 0 && age < live_entries ? previous : number - live_entries;
++  };
++  const size_t mask = buckets_.size() - 1;
++  entry.previous_by_name =
++      link_to(std::exchange(buckets_[name_hash & mask].by_name, number));
++  entry.previous_by_entry =
++      link_to(std::exchange(buckets_[entry.entry_hash & mask].by_entry, number));
 +}
 +
-+void HpackHeaderTable::GrowIndex() {
-+  const std::vector<IndexSlot> old_slots = std::move(slots_);
-+  const size_t capacity =
-+      old_slots.empty() ? kInitialIndexCapacity : 2 * old_slots.size();
-+  slots_ = std::vector<IndexSlot>(capacity);
-+  heads_by_name_.assign(capacity, 0);
-+  heads_by_entry_.assign(capacity, 0);
-+  for (const HpackEntry& entry : dynamic_entries_) {
-+    const IndexSlot& old =
-+        old_slots[(entry.added_index() + 1) & (old_slots.size() - 1)];
-+    AddToIndex(&entry, old.name_hash, old.entry_hash);
++void HpackHeaderTable::GrowBuckets() {
++  // The number before the oldest entry is not live, like those of empty buckets.
++  InsertionNumber number =
++      last_insertion() - static_cast<InsertionNumber>(dynamic_entries_.size());
++  buckets_.assign(buckets_.empty() ? kInitialBuckets : 2 * buckets_.size(),
++                  {number, number});
++  for (DynamicEntry& entry : dynamic_entries_) {
++    Link(entry, ++number, absl::HashOf(entry.name()));
    }
  }
  
  void HpackHeaderTable::TryAddEntry(absl::string_view name,
                                     absl::string_view value) {
+-  // Since |dynamic_entries_| has iterator stability, |name| and |value| are
+-  // valid even after evicting other entries and push_back() making room for
+-  // the new one.
 +  TryAddEntry(name, value, absl::HashOf(name));
 +}
 +
 +void HpackHeaderTable::TryAddEntry(absl::string_view name,
 +                                   absl::string_view value, size_t name_hash) {
-   // Since |dynamic_entries_| has iterator stability, |name| and |value| are
-   // valid even after evicting other entries and push_back() making room for
-   // the new one.
-@@ -152,40 +274,14 @@ void HpackHeaderTable::TryAddEntry(absl::string_view name,
+   Evict(EvictionCountForEntry(name, value));
+ 
+   const size_t entry_size = HpackEntry::Size(name, value);
+@@ -152,40 +350,15 @@ void HpackHeaderTable::TryAddEntry(absl::string_view name,
      return;
    }
  
-+  if (dynamic_entries_.size() == slots_.size()) {
-+    GrowIndex();
-+  }
-   dynamic_entries_.push_back(HpackEntry{std::string(name), std::string(value),
-                                         dynamic_table_insertions_});
+-  dynamic_entries_.push_back(HpackEntry{std::string(name), std::string(value),
+-                                        dynamic_table_insertions_});
 -  // This needs to be incremented before we use dynamic_index_ and
 -  // dynamic_name_index_ next time.
++  if (dynamic_entries_.size() == buckets_.size()) {
++    GrowBuckets();
++  }
++  DynamicEntry& entry =
++      dynamic_strings_.AddEntry(name, value, dynamic_entries_);
++  entry.entry_hash = HashEntry(name_hash, value);
    ++dynamic_table_insertions_;
    size_ += entry_size;
 -  const HpackEntry* new_entry = &dynamic_entries_.back();
@@ -1378,30 +3002,65 @@ index c0f216e..e283e9d 100644
 -    auto insert_result = dynamic_name_index_.insert(new_entry);
 -    QUICHE_CHECK(insert_result.second);
 -  }
-+  AddToIndex(&dynamic_entries_.back(), name_hash, HashEntry(name_hash, value));
++  Link(entry, last_insertion(), name_hash);
  }
  
  }  // namespace spdy
 diff --git a/quiche/http2/hpack/hpack_header_table.h b/quiche/http2/hpack/hpack_header_table.h
-index 88022fc..1fc4ee1 100644
+index 88022fc..550dcf5 100644
 --- a/quiche/http2/hpack/hpack_header_table.h
 +++ b/quiche/http2/hpack/hpack_header_table.h
-@@ -6,13 +6,12 @@
+@@ -6,16 +6,17 @@
  #define QUICHE_HTTP2_HPACK_HPACK_HEADER_TABLE_H_
  
  #include <cstddef>
 +#include <cstdint>
  #include <memory>
++#include <optional>
  #include <vector>
  
- #include "absl/container/chunked_queue.h"
+-#include "absl/container/chunked_queue.h"
  #include "absl/container/flat_hash_map.h"
 -#include "absl/container/flat_hash_set.h"
 -#include "absl/hash/hash.h"
  #include "absl/strings/string_view.h"
  #include "quiche/http2/hpack/hpack_entry.h"
++#include "quiche/http2/hpack/hpack_string_ring.h"
  #include "quiche/common/platform/api/quiche_export.h"
-@@ -46,6 +45,18 @@ class QUICHE_EXPORT HpackHeaderTable {
++#include "quiche/common/quiche_circular_deque.h"
+ 
+ // All section references below are to http://tools.ietf.org/html/rfc7541.
+ 
+@@ -39,13 +40,44 @@ class QUICHE_EXPORT HpackHeaderTable {
+   // is initialized once and never changed after.
+   using StaticEntryTable = std::vector<HpackEntry>;
+ 
+-  // HpackHeaderTable takes advantage of the deque property that references
+-  // remain valid, so long as insertions & deletions are at the head & tail.
+-  using DynamicEntryTable = absl::chunked_queue<HpackEntry, 4, 64>;
++  // Counts the dynamic entries that have been inserted, starting at 1. Wraps
++  // around eventually, see Link().
++  using InsertionNumber = uint32_t;
++
++  // Identifies an entry: a static one by its index, a dynamic one by its
++  // insertion number plus kStaticTableSize.
++  using Position = uint32_t;
++
++  // An entry that is linked to older ones with the same hash, see FindByName(),
++  // and to the one that is expected to be looked up next.
++  struct QUICHE_EXPORT DynamicEntry : public HpackEntry {
++    explicit DynamicEntry(HpackEntry&& entry) : HpackEntry(std::move(entry)) {}
++
++    uint32_t entry_hash = 0;
++    InsertionNumber previous_by_name = 0;
++    InsertionNumber previous_by_entry = 0;
++    Position next_match = 0;
++  };
++
++  // The oldest entry is at the front.
++  using DynamicEntryTable =
++      quiche::QuicheCircularDeque<DynamicEntry, /*MinCapacityIncrement=*/16>;
+ 
    using NameValueToEntryMap = absl::flat_hash_map<HpackLookupEntry, size_t>;
    using NameToEntryMap = absl::flat_hash_map<absl::string_view, size_t>;
  
@@ -1420,19 +3079,28 @@ index 88022fc..1fc4ee1 100644
    HpackHeaderTable();
    HpackHeaderTable(const HpackHeaderTable&) = delete;
    HpackHeaderTable& operator=(const HpackHeaderTable&) = delete;
-@@ -71,6 +82,10 @@ class QUICHE_EXPORT HpackHeaderTable {
+@@ -71,6 +103,12 @@ class QUICHE_EXPORT HpackHeaderTable {
    // or kHpackEntryNotFound if no matching entry is found.
    size_t GetByNameAndValue(absl::string_view name, absl::string_view value);
  
 +  // Equivalent to GetByNameAndValue() followed by GetByName() if there was no
-+  // match, but hashes the name only once.
-+  LookupResult Lookup(absl::string_view name, absl::string_view value) const;
++  // match, but hashes the name only once. Faster if the entries are looked up in
++  // the same order as before, which is the case for most header lists. May
++  // return any of the indexes if an entry has been added several times.
++  LookupResult Lookup(absl::string_view name, absl::string_view value);
 +
    // Sets the maximum size of the header table, evicting entries if
    // necessary as described in 5.2. The value of `max_size` must not exceed
    // `settings_size_bound()`.
-@@ -92,6 +107,10 @@ class QUICHE_EXPORT HpackHeaderTable {
-   // to be evicted, but they may point to an entry which is not.
+@@ -87,11 +125,14 @@ class QUICHE_EXPORT HpackHeaderTable {
+                    DynamicEntryTable::iterator* begin_out,
+                    DynamicEntryTable::iterator* end_out);
+ 
+-  // Adds an entry for the representation, evicting entries as needed. |name|
+-  // and |value| must not point to an entry in |dynamic_entries_| which is about
+-  // to be evicted, but they may point to an entry which is not.
++  // Adds an entry for the representation, evicting entries as needed. |value|
++  // must not point to an entry in |dynamic_entries_|.
    void TryAddEntry(absl::string_view name, absl::string_view value);
  
 +  // Same as above, for a `name_hash` obtained from Lookup().
@@ -1442,39 +3110,62 @@ index 88022fc..1fc4ee1 100644
   private:
    // Returns number of evictions required to enter |name| & |value|.
    size_t EvictionCountForEntry(absl::string_view name,
-@@ -103,75 +122,54 @@ class QUICHE_EXPORT HpackHeaderTable {
+@@ -103,75 +144,70 @@ class QUICHE_EXPORT HpackHeaderTable {
    // Evicts |count| oldest entries from the table.
    void Evict(size_t count);
  
 -  // |static_entries_|, |static_index_|, and |static_name_index_| are owned by
 -  // HpackStaticTable singleton.
-+  // Dynamic entries are identified by their insertion number, starting at 1, so
-+  // that 0 can terminate a chain. An entry is live until it is evicted.
-+  using InsertionNumber = uint64_t;
-+
-+  // Lookup data for one dynamic entry. Entries with colliding hashes form
-+  // chains from the most recent to the oldest. Eviction happens in insertion
-+  // order, so everything after the first evicted link of a chain is evicted as
-+  // well, and evicting an entry does not need to update any chain.
-+  struct QUICHE_EXPORT IndexSlot {
-+    const HpackEntry* entry = nullptr;
-+    size_t name_hash = 0;
-+    size_t entry_hash = 0;
-+    InsertionNumber previous_by_name = 0;
-+    InsertionNumber previous_by_entry = 0;
-+  };
- 
--  // Stores HpackEntries.
--  const StaticEntryTable& static_entries_;
--  DynamicEntryTable dynamic_entries_;
-+  bool IsLive(InsertionNumber number) const {
-+    return number > dynamic_table_insertions_ - dynamic_entries_.size();
++  // Entries whose hashes fall into the same bucket form a chain from the most
++  // recent to the oldest. An entry is live until it is evicted. Eviction happens
++  // in insertion order, so everything after the first evicted link of a chain is
++  // evicted as well, and evicting an entry does not need to update any chain.
++  InsertionNumber last_insertion() const {
++    return static_cast<InsertionNumber>(dynamic_table_insertions_);
 +  }
-+  const IndexSlot& SlotFor(InsertionNumber number) const {
-+    return slots_[number & (slots_.size() - 1)];
++  bool IsLive(InsertionNumber number) const {
++    return last_insertion() - number < dynamic_entries_.size();
++  }
++  // The position in `dynamic_entries_` of an entry that must be live.
++  size_t OffsetOf(InsertionNumber number) const {
++    return dynamic_entries_.size() - 1 - (last_insertion() - number);
++  }
++  const DynamicEntry& EntryFor(InsertionNumber number) const {
++    return dynamic_entries_[OffsetOf(number)];
 +  }
 +  size_t IndexOf(InsertionNumber number) const;
++
++  // Same as Lookup(), but independent of earlier lookups.
++  LookupResult Find(absl::string_view name, absl::string_view value) const;
++
++  // Returns the entry at `position`, or nullptr if there is none.
++  const HpackEntry* GetEntry(Position position) const;
++
++  // Returns the link to the entry that has been looked up after the one at
++  // `position`, which must exist.
++  Position& NextMatch(Position position);
++
++  // Return the most recent live entry that matches, or nullopt.
++  std::optional<InsertionNumber> FindByName(absl::string_view name,
++                                            size_t name_hash) const;
++  std::optional<InsertionNumber> FindByEntry(absl::string_view name,
++                                             absl::string_view value,
++                                             uint32_t entry_hash) const;
++
++  // Puts an entry, which must be the most recent one that has been linked, at the
++  // front of its chains.
++  void Link(DynamicEntry& entry, InsertionNumber number, size_t name_hash);
++
++  // Doubles the number of buckets and links all entries again.
++  void GrowBuckets();
++
++  // Owned by the HpackStaticTable singleton.
++  const StaticEntryTable& static_entries_;
  
+   // Stores HpackEntries.
+-  const StaticEntryTable& static_entries_;
+   DynamicEntryTable dynamic_entries_;
+-
 -  // Tracks the index of the unique HpackEntry for a given header name and
 -  // value.  Keys consist of string_views that point to strings stored in
 -  // |static_entries_|.
@@ -1493,7 +3184,15 @@ index 88022fc..1fc4ee1 100644
 -    size_t operator()(const HpackLookupEntry& entry) const {
 -      return absl::HashOf(entry.name, entry.value);
 -    }
--  };
++  HpackStringRing dynamic_strings_;
++
++  // The most recent entry of each chain. There are at least as many buckets as
++  // live entries, and their number is a power of two. Empty until the first
++  // insertion.
++  struct Bucket {
++    InsertionNumber by_name = 0;
++    InsertionNumber by_entry = 0;
+   };
 -  struct NameValueEq {
 -    using is_transparent = void;
 -    bool operator()(const HpackEntry* lhs, const HpackEntry* rhs) const {
@@ -1503,11 +3202,7 @@ index 88022fc..1fc4ee1 100644
 -      return lhs->name() == rhs.name && lhs->value() == rhs.value;
 -    }
 -  };
-+  // Returns the most recent live entry that matches, or 0.
-+  InsertionNumber FindByName(absl::string_view name, size_t name_hash) const;
-+  InsertionNumber FindByEntry(absl::string_view name, absl::string_view value,
-+                              size_t entry_hash) const;
- 
+-
 -  struct NameHash {
 -    using is_transparent = void;
 -    size_t operator()(const HpackEntry* entry) const {
@@ -1526,48 +3221,99 @@ index 88022fc..1fc4ee1 100644
 -      return lhs->name() == rhs;
 -    }
 -  };
-+  // Makes `entry`, which has just been inserted, visible to lookups.
-+  void AddToIndex(const HpackEntry* entry, size_t name_hash, size_t entry_hash);
-+
-+  // Doubles the capacity of the index and relinks the live entries.
-+  void GrowIndex();
- 
+-
 -  using DynamicIndexSet =
 -      absl::flat_hash_set<const HpackEntry*, NameValueHash, NameValueEq>;
 -  using DynamicNameIndexSet =
 -      absl::flat_hash_set<const HpackEntry*, NameHash, NameEq>;
-+  // Owned by the HpackStaticTable singleton.
-+  const StaticEntryTable& static_entries_;
-+
-+  // Stores HpackEntries.
-+  DynamicEntryTable dynamic_entries_;
- 
+-
 -  // Tracks the most recently inserted HpackEntry for a given header name and
 -  // value. Stored as a set of HpackEntry pointers to look up string data in
 -  // |dynamic_entries_| without duplicating string keys.
 -  DynamicIndexSet dynamic_index_;
-+  // Ring of lookup data for the live entries. The size is a power of two and at
-+  // least the number of live entries. Empty until the first insertion.
-+  std::vector<IndexSlot> slots_;
++  std::vector<Bucket> buckets_;
  
 -  // Tracks the most recently inserted HpackEntry for a given header name.
 -  // Stored as a set of HpackEntry pointers to look up string data in
 -  // |dynamic_entries_| without duplicating string keys.
 -  DynamicNameIndexSet dynamic_name_index_;
-+  // Heads of the chains, with the same size as `slots_`.
-+  std::vector<InsertionNumber> heads_by_name_;
-+  std::vector<InsertionNumber> heads_by_entry_;
++  // The entry that Lookup() has found last, and the one that it expects next.
++  // Entries of the static table share a few links.
++  Position last_match_ = 0;
++  Position expected_match_ = 0;
++  Position next_match_after_static_[8] = {};
  
    // Last acknowledged value for SETTINGS_HEADER_TABLE_SIZE.
    size_t settings_size_bound_;
 diff --git a/quiche/http2/hpack/hpack_header_table_test.cc b/quiche/http2/hpack/hpack_header_table_test.cc
-index c5f9bdc..4ebd78b 100644
+index c5f9bdc..84ab774 100644
 --- a/quiche/http2/hpack/hpack_header_table_test.cc
 +++ b/quiche/http2/hpack/hpack_header_table_test.cc
-@@ -377,6 +377,35 @@ TEST_F(HpackHeaderTableTest, TryAddEntryEviction) {
+@@ -12,10 +12,12 @@
+ #include <vector>
+ 
+ #include "absl/functional/overload.h"
++#include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
+ #include "quiche/http2/hpack/hpack_constants.h"
+ #include "quiche/http2/hpack/hpack_entry.h"
+ #include "quiche/http2/hpack/hpack_static_table.h"
++#include "quiche/http2/test_tools/http2_random.h"
+ #include "quiche/common/platform/api/quiche_fuzztest.h"
+ #include "quiche/common/platform/api/quiche_test.h"
+ 
+@@ -62,6 +64,10 @@ class HpackHeaderTablePeer {
+     return table_->EvictionCountToReclaim(reclaim_size);
+   }
+   void Evict(size_t count) { return table_->Evict(count); }
++  // As if so many entries had been inserted and evicted again.
++  void SkipInsertions(uint64_t count) {
++    table_->dynamic_table_insertions_ += count;
++  }
+ 
+  private:
+   HpackHeaderTable* table_;
+@@ -377,8 +383,103 @@ TEST_F(HpackHeaderTableTest, TryAddEntryEviction) {
              table_.GetByNameAndValue(long_entry.name(), long_entry.value()));
  }
  
++// Lookup() guesses the next entry from the order of earlier lookups. This must
++// not change the result, whatever the order is.
++TEST_F(HpackHeaderTableTest, LookupInAnyOrder) {
++  http2::test::Http2Random random;
++  table_.SetMaxSize(1000);
++  size_t hits = 0;
++  for (int i = 0; i < 20000; ++i) {
++    // Mostly the same sequence, which also has static entries and misses.
++    const uint32_t field = random.OneIn(10) ? random.Uniform(12) : i % 12;
++    const std::string name = field < 2    ? ":method"
++                             : field == 2 ? "accept-encoding"
++                                          : absl::StrCat("name-", field);
++    const std::string value = field == 0                         ? "GET"
++                              : field == 1                       ? "POST"
++                              : field == 2                       ? "gzip, deflate"
++                              : field > 9 || random.OneIn(20)    ? absl::StrCat(i)
++                                                                 : "value";
++    const size_t entry_index = table_.GetByNameAndValue(name, value);
++    const size_t name_index = table_.GetByName(name);
++    const auto result = table_.Lookup(name, value);
++    ASSERT_EQ(entry_index, result.entry_index) << name << ": " << value;
++    if (entry_index != kHpackEntryNotFound) {
++      ++hits;
++      continue;
++    }
++    ASSERT_EQ(name_index, result.name_index) << name;
++    if (!random.OneIn(5)) {
++      table_.TryAddEntry(name, value, result.name_hash);
++    }
++    if (random.OneIn(2000)) {
++      table_.SetMaxSize(0);
++      table_.SetMaxSize(1000);
++    }
++  }
++  EXPECT_GT(hits, 10000u);
++}
++
 +// Entries evicted from the front must not be found through the chains of newer
 +// entries, including after the index has grown and wrapped around.
 +TEST_F(HpackHeaderTableTest, LookupAfterManyInsertions) {
@@ -1599,32 +3345,122 @@ index c5f9bdc..4ebd78b 100644
 +
  // Fill a header table with entries, and then add an entry bigger than
  // the entire table. Make sure no entry remains in the table.
++// After 2^32 insertions, the index may still have the number of an entry that is
++// long gone, and which now belongs to a new one.
++TEST_F(HpackHeaderTableTest, LookupAfterNumbersWrapAround) {
++  for (const uint32_t newer_entries : {0, 1, 20}) {
++    HpackHeaderTable table;
++    test::HpackHeaderTablePeer peer(&table);
++    // The index does not grow any more after this.
++    for (int i = 0; i < 300; ++i) {
++      table.TryAddEntry("a", "");
++    }
++    table.TryAddEntry("rare", "old");
++    table.SetMaxSize(0);
++    table.SetMaxSize(table.settings_size_bound());
++    peer.SkipInsertions((uint64_t{1} << 32) - 1 - newer_entries);
++    for (uint32_t i = 0; i <= newer_entries; ++i) {
++      table.TryAddEntry("rare", absl::StrCat(i));
++    }
++    for (int i = 0; i < 1000; ++i) {
++      const std::string unknown = absl::StrCat("unknown-", i);
++      EXPECT_EQ(kHpackEntryNotFound, table.GetByName(unknown));
++      EXPECT_EQ(kHpackEntryNotFound, table.GetByNameAndValue("rare", unknown));
++    }
++    for (uint32_t i = 0; i <= newer_entries; ++i) {
++      EXPECT_EQ(kStaticTableSize + 1 + newer_entries - i,
++                table.GetByNameAndValue("rare", absl::StrCat(i)));
++    }
++  }
++}
++
  TEST_F(HpackHeaderTableTest, TryAddTooLargeEntry) {
+   HpackEntryVector entries = MakeEntriesOfTotalSize(table_.max_size());
+   AddEntriesExpectNoEviction(entries);
 diff --git a/quiche/http2/hpack/hpack_output_stream.cc b/quiche/http2/hpack/hpack_output_stream.cc
-index aa50c0a..2c004ec 100644
+index aa50c0a..2ffb73d 100644
 --- a/quiche/http2/hpack/hpack_output_stream.cc
 +++ b/quiche/http2/hpack/hpack_output_stream.cc
-@@ -68,6 +68,32 @@ void HpackOutputStream::AppendUint32(uint32_t I) {
+@@ -6,15 +6,44 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <string>
+ #include <utility>
+ 
+ #include "absl/strings/string_view.h"
+ #include "quiche/http2/hpack/hpack_constants.h"
++#include "quiche/http2/hpack/huffman/hpack_huffman_encoder.h"
+ #include "quiche/common/platform/api/quiche_logging.h"
+ 
+ namespace spdy {
+ 
++namespace {
++
++constexpr size_t kMaxPrefixedUint32Size = 6;
++
++// Writes `prefix` followed by `value`, as described in RFC 7541 section 5.1.
++// Returns the number of bytes.
++size_t WritePrefixedUint32(HpackPrefix prefix, uint32_t value, char* output) {
++  const size_t value_bits = 8 - prefix.bit_size;
++  const uint8_t first_byte = static_cast<uint8_t>(prefix.bits << value_bits);
++  const uint8_t max_value = static_cast<uint8_t>((1 << value_bits) - 1);
++  if (value < max_value) {
++    output[0] = static_cast<char>(first_byte | value);
++    return 1;
++  }
++  output[0] = static_cast<char>(first_byte | max_value);
++  value -= max_value;
++  size_t size = 1;
++  while (value > 0x7f) {
++    output[size++] = static_cast<char>((value & 0x7f) | 0x80);
++    value >>= 7;
++  }
++  output[size++] = static_cast<char>(value);
++  return size;
++}
++
++}  // namespace
++
+ HpackOutputStream::HpackOutputStream() : bit_offset_(0) {}
+ 
+ HpackOutputStream::~HpackOutputStream() = default;
+@@ -68,6 +97,46 @@ void HpackOutputStream::AppendUint32(uint32_t I) {
    QUICHE_DCHECK_EQ(bit_offset_, 0u);
  }
  
 +void HpackOutputStream::AppendPrefixedUint32(HpackPrefix prefix,
 +                                             uint32_t value) {
 +  QUICHE_DCHECK_EQ(bit_offset_, 0u);
-+  const size_t value_bits = 8 - prefix.bit_size;
-+  const uint8_t first_byte = static_cast<uint8_t>(prefix.bits << value_bits);
-+  const uint8_t max_value = static_cast<uint8_t>((1 << value_bits) - 1);
-+  if (value < max_value) {
-+    buffer_.push_back(static_cast<char>(first_byte | value));
-+    return;
++  char bytes[kMaxPrefixedUint32Size];
++  buffer_.append(bytes, WritePrefixedUint32(prefix, value, bytes));
++}
++
++bool HpackOutputStream::AppendHuffmanString(HpackPrefix prefix,
++                                            absl::string_view str) {
++  QUICHE_DCHECK_EQ(bit_offset_, 0u);
++  const size_t start = buffer_.size();
++  buffer_.resize(start + kMaxPrefixedUint32Size + str.size() +
++                 http2::kHuffmanEncodeSlack);
++  char* const output = &buffer_[start];
++  // The length usually takes as many bytes as the one of `str`, so that the
++  // encoding is in the right place.
++  const size_t expected_offset =
++      WritePrefixedUint32(prefix, static_cast<uint32_t>(str.size()), output);
++  const size_t encoded_size =
++      http2::HuffmanEncodeIfShorter(str, output + expected_offset);
++  if (encoded_size == 0) {
++    buffer_.resize(start);
++    return false;
 +  }
-+  buffer_.push_back(static_cast<char>(first_byte | max_value));
-+  value -= max_value;
-+  while (value > 0x7f) {
-+    buffer_.push_back(static_cast<char>((value & 0x7f) | 0x80));
-+    value >>= 7;
++  const size_t offset =
++      WritePrefixedUint32(prefix, static_cast<uint32_t>(encoded_size), output);
++  if (offset != expected_offset) {
++    std::memmove(output + offset, output + expected_offset, encoded_size);
 +  }
-+  buffer_.push_back(static_cast<char>(value));
++  buffer_.resize(start + offset + encoded_size);
++  return true;
 +}
 +
 +void HpackOutputStream::Start(size_t headroom, size_t capacity) {
@@ -1638,16 +3474,21 @@ index aa50c0a..2c004ec 100644
    QUICHE_DCHECK_EQ(bit_offset_, 0u);
    return &buffer_;
 diff --git a/quiche/http2/hpack/hpack_output_stream.h b/quiche/http2/hpack/hpack_output_stream.h
-index c56ba87..715e440 100644
+index c56ba87..ede45b8 100644
 --- a/quiche/http2/hpack/hpack_output_stream.h
 +++ b/quiche/http2/hpack/hpack_output_stream.h
-@@ -48,6 +48,14 @@ class QUICHE_EXPORT HpackOutputStream {
+@@ -48,6 +48,19 @@ class QUICHE_EXPORT HpackOutputStream {
    // boundary after this function is called.
    void AppendUint32(uint32_t I);
  
 +  // Equivalent to AppendPrefix(prefix) followed by AppendUint32(value). The
 +  // internal buffer must end on a byte boundary.
 +  void AppendPrefixedUint32(HpackPrefix prefix, uint32_t value);
++
++  // Appends the Huffman encoding of `str` after its length, which starts with
++  // `prefix`. Does nothing and returns false if the encoding is not shorter than
++  // `str`. The internal buffer must end on a byte boundary.
++  bool AppendHuffmanString(HpackPrefix prefix, absl::string_view str);
 +
 +  // Prepares an empty stream for up to `capacity` bytes of output, of which the
 +  // first `headroom` are zero.
@@ -1656,3 +3497,1127 @@ index c56ba87..715e440 100644
    // Return pointer to internal buffer.  |bit_offset_| needs to be zero.
    std::string* MutableString();
  
+diff --git a/quiche/http2/hpack/hpack_output_stream_test.cc b/quiche/http2/hpack/hpack_output_stream_test.cc
+index c5a764a..69e6f8d 100644
+--- a/quiche/http2/hpack/hpack_output_stream_test.cc
++++ b/quiche/http2/hpack/hpack_output_stream_test.cc
+@@ -4,9 +4,12 @@
+ 
+ #include "quiche/http2/hpack/hpack_output_stream.h"
+ 
++#include <cstddef>
+ #include <cstdint>
+ #include <string>
+ 
++#include "quiche/http2/hpack/hpack_constants.h"
++#include "quiche/http2/hpack/huffman/hpack_huffman_encoder.h"
+ #include "quiche/common/platform/api/quiche_test.h"
+ 
+ namespace spdy {
+@@ -280,6 +283,29 @@ TEST(HpackOutputStreamTest, MutableString) {
+   EXPECT_EQ("12foobar", str);
+ }
+ 
++TEST(HpackOutputStreamTest, AppendHuffmanString) {
++  constexpr HpackPrefix kPrefix = {0x1, 1};
++  // The length of the encoding takes fewer bytes than the one of the string for
++  // some of these sizes.
++  for (size_t size = 1; size < 700; ++size) {
++    const std::string str(size, size % 2 == 0 ? 'a' : 'X');
++    const size_t encoded_size = http2::HuffmanSize(str);
++    HpackOutputStream output_stream;
++    output_stream.AppendBytes("before");
++    HpackOutputStream expected;
++    expected.AppendBytes("before");
++    EXPECT_EQ(encoded_size < size,
++              output_stream.AppendHuffmanString(kPrefix, str));
++    if (encoded_size < size) {
++      expected.AppendPrefixedUint32(kPrefix, encoded_size);
++      http2::HuffmanEncode(str, encoded_size, expected.MutableString());
++    }
++    output_stream.AppendBytes("after");
++    expected.AppendBytes("after");
++    EXPECT_EQ(expected.TakeString(), output_stream.TakeString()) << size;
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace spdy
+diff --git a/quiche/http2/hpack/hpack_string_ring.cc b/quiche/http2/hpack/hpack_string_ring.cc
+new file mode 100644
+index 0000000..e5a050b
+--- /dev/null
++++ b/quiche/http2/hpack/hpack_string_ring.cc
+@@ -0,0 +1,50 @@
++// Copyright 2026 The Chromium Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "quiche/http2/hpack/hpack_string_ring.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++
++namespace spdy {
++
++char* HpackStringRing::Allocate(size_t size, const char* oldest) {
++  // The strings are either in [begin, end_), or in [begin, ...) and [0, end_).
++  size_t begin = 0;
++  if (oldest == nullptr) {
++    end_ = 0;
++  } else {
++    begin = oldest - storage_.get();
++    if (end_ <= begin) {
++      if (size > begin - end_) {
++        return nullptr;
++      }
++      end_ += size;
++      return storage_.get() + end_ - size;
++    }
++  }
++  if (size > capacity_ - end_) {
++    if (size > begin) {
++      return nullptr;
++    }
++    end_ = 0;
++  }
++  end_ += size;
++  return storage_.get() + end_ - size;
++}
++
++std::unique_ptr<char[]> HpackStringRing::Reallocate(size_t size) {
++  // Grow fast at first. After that, leave some room for the gap at the end,
++  // which is there whenever the next strings do not fit. If there was only too
++  // little room because of the gap, a ring of the same size would not help.
++  size = std::max<size_t>({size, capacity_, 256});
++  capacity_ = size < 1024 ? 2 * size : size + size / 8 + 128;
++  std::unique_ptr<char[]> previous_storage(new char[capacity_]);
++  storage_.swap(previous_storage);
++  return previous_storage;
++}
++
++}  // namespace spdy
+diff --git a/quiche/http2/hpack/hpack_string_ring.h b/quiche/http2/hpack/hpack_string_ring.h
+new file mode 100644
+index 0000000..76d74ee
+--- /dev/null
++++ b/quiche/http2/hpack/hpack_string_ring.h
+@@ -0,0 +1,90 @@
++// Copyright 2026 The Chromium Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef QUICHE_HTTP2_HPACK_HPACK_STRING_RING_H_
++#define QUICHE_HTTP2_HPACK_HPACK_STRING_RING_H_
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++
++#include "absl/strings/string_view.h"
++#include "quiche/http2/hpack/hpack_entry.h"
++#include "quiche/common/platform/api/quiche_export.h"
++#include "quiche/common/platform/api/quiche_logging.h"
++
++namespace spdy {
++
++// Holds the strings of the entries of a dynamic table. Entries are added at one
++// end of the table and evicted at the other one, so the memory can be used as a
++// ring. Adding an entry only allocates memory if there is not enough of it yet.
++class QUICHE_EXPORT HpackStringRing {
++ public:
++  HpackStringRing() = default;
++  HpackStringRing(const HpackStringRing&) = delete;
++  HpackStringRing& operator=(const HpackStringRing&) = delete;
++
++  // Adds an entry to the end of `entries`. These must be all the entries whose
++  // strings are in this ring, starting with the oldest one. `name` may belong to
++  // one of them, or to one that has been evicted since the last call.
++  template <typename Entries>
++  typename Entries::value_type& AddEntry(absl::string_view name,
++                                         absl::string_view value,
++                                         Entries& entries) {
++    QUICHE_CHECK_LE(value.size(), HpackEntry::kMaxValueSize);
++    const size_t size = RoomFor(name.size() + value.size());
++    char* strings =
++        Allocate(size, entries.empty() ? nullptr : entries.front().strings_);
++    // Keeps `name` valid.
++    std::unique_ptr<char[]> previous_storage;
++    if (strings == nullptr) {
++      size_t total_size = size;
++      for (const auto& entry : entries) {
++        total_size += RoomFor(entry.strings_size());
++      }
++      previous_storage = Reallocate(total_size);
++      strings = storage_.get();
++      for (auto& entry : entries) {
++        std::copy_n(entry.strings_, entry.strings_size(), strings);
++        entry.strings_ = strings;
++        strings += RoomFor(entry.strings_size());
++      }
++      end_ = total_size;
++    }
++    if (!name.empty()) {
++      // The strings of an evicted entry may overlap with their new place.
++      std::memmove(strings, name.data(), name.size());
++    }
++    std::copy(value.begin(), value.end(), strings + name.size());
++    entries.push_back(typename Entries::value_type(
++        HpackEntry(strings, name.size(), value.size())));
++    return entries.back();
++  }
++
++ private:
++  // Every entry has at least one byte, so that no two of them start at the same
++  // place.
++  static size_t RoomFor(size_t strings_size) {
++    return std::max<size_t>(strings_size, 1);
++  }
++
++  // Returns `size` bytes after the most recent strings, or nullptr if they are
++  // not free. `oldest` points to the oldest strings, if there are any.
++  char* Allocate(size_t size, const char* oldest);
++
++  // Replaces the storage with a new one that has more than `size` bytes, and
++  // returns the previous one.
++  std::unique_ptr<char[]> Reallocate(size_t size);
++
++  std::unique_ptr<char[]> storage_;
++  size_t capacity_ = 0;
++  // The end of the most recent strings.
++  size_t end_ = 0;
++};
++
++}  // namespace spdy
++
++#endif  // QUICHE_HTTP2_HPACK_HPACK_STRING_RING_H_
+diff --git a/quiche/http2/hpack/hpack_string_ring_test.cc b/quiche/http2/hpack/hpack_string_ring_test.cc
+new file mode 100644
+index 0000000..4b61038
+--- /dev/null
++++ b/quiche/http2/hpack/hpack_string_ring_test.cc
+@@ -0,0 +1,120 @@
++// Copyright 2026 The Chromium Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "quiche/http2/hpack/hpack_string_ring.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <deque>
++#include <string>
++#include <utility>
++
++#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
++#include "quiche/http2/hpack/hpack_entry.h"
++#include "quiche/http2/test_tools/http2_random.h"
++#include "quiche/common/platform/api/quiche_test.h"
++#include "quiche/common/quiche_circular_deque.h"
++
++namespace spdy {
++namespace {
++
++class HpackStringRingTest : public quiche::test::QuicheTest {
++ protected:
++  void Add(const std::string& name, const std::string& value) {
++    const HpackEntry& entry = ring_.AddEntry(name, value, entries_);
++    EXPECT_EQ(name, entry.name());
++    EXPECT_EQ(value, entry.value());
++    expected_.emplace_back(name, value);
++  }
++
++  void RemoveOldest() {
++    entries_.pop_front();
++    expected_.pop_front();
++  }
++
++  void ExpectAllEntriesIntact() {
++    ASSERT_EQ(expected_.size(), entries_.size());
++    for (size_t i = 0; i < expected_.size(); ++i) {
++      ASSERT_EQ(expected_[i].first, entries_[i].name());
++      ASSERT_EQ(expected_[i].second, entries_[i].value());
++    }
++  }
++
++  HpackStringRing ring_;
++  quiche::QuicheCircularDeque<HpackEntry> entries_;
++  std::deque<std::pair<std::string, std::string>> expected_;
++};
++
++TEST_F(HpackStringRingTest, EntriesOfAllSizes) {
++  http2::test::Http2Random random;
++  for (int i = 0; i < 5000; ++i) {
++    Add(absl::StrCat("name-", i), random.RandString(random.Uniform(
++                                      random.OneIn(20) ? 3000 : 60)));
++    // Up to 30 entries, and sometimes none at all.
++    while (!entries_.empty() &&
++           (entries_.size() > 30 || random.OneIn(i % 1000 < 30 ? 1 : 3))) {
++      RemoveOldest();
++    }
++    ExpectAllEntriesIntact();
++  }
++}
++
++TEST_F(HpackStringRingTest, KeepsItsMemory) {
++  auto next = [this, i = 0]() mutable {
++    Add(absl::StrCat("name-", i), std::string(i % 50, 'x'));
++    ++i;
++    if (entries_.size() > 20) {
++      RemoveOldest();
++    }
++  };
++  for (int i = 0; i < 1000; ++i) {
++    next();
++  }
++  const char* lowest = entries_.front().name().data();
++  const char* highest = lowest;
++  for (int i = 0; i < 1000; ++i) {
++    next();
++    lowest = std::min(lowest, entries_.back().name().data());
++    highest = std::max(highest, entries_.back().name().data());
++  }
++  // There are never more than 21 entries of up to 59 bytes.
++  EXPECT_LT(highest - lowest, 2 * 21 * 59);
++  ExpectAllEntriesIntact();
++}
++
++TEST_F(HpackStringRingTest, NameOfAnotherEntry) {
++  // The new strings take the place of the ones that have been evicted.
++  for (size_t size = 1; size < 600; ++size) {
++    const std::string name(size, 'n');
++    Add(name, "value");
++    const HpackEntry& entry =
++        ring_.AddEntry(entries_.back().name(), "other value", entries_);
++    EXPECT_EQ(name, entry.name());
++    EXPECT_EQ("other value", entry.value());
++
++    const absl::string_view evicted_name = entries_.front().name();
++    const std::string copy(evicted_name);
++    entries_.clear();
++    expected_.clear();
++    EXPECT_EQ(copy, ring_.AddEntry(evicted_name, "v", entries_).name());
++    entries_.clear();
++  }
++}
++
++TEST_F(HpackStringRingTest, EntriesWithoutStrings) {
++  for (int i = 0; i < 1000; ++i) {
++    Add("", "");
++    if (i % 3 == 0) {
++      Add("name", "");
++      Add("", "value");
++      RemoveOldest();
++      RemoveOldest();
++    }
++    ExpectAllEntriesIntact();
++  }
++}
++
++}  // namespace
++}  // namespace spdy
+diff --git a/quiche/http2/hpack/huffman/hpack_huffman_decoder.cc b/quiche/http2/hpack/huffman/hpack_huffman_decoder.cc
+index 4688782..5cdd2a3 100644
+--- a/quiche/http2/hpack/huffman/hpack_huffman_decoder.cc
++++ b/quiche/http2/hpack/huffman/hpack_huffman_decoder.cc
+@@ -6,11 +6,17 @@
+ 
+ #include <array>
+ #include <bitset>
++#include <cstddef>
++#include <cstdint>
+ #include <cstring>
+ #include <limits>
++#include <optional>
+ #include <ostream>
+ #include <sstream>
+ 
++#include "absl/base/attributes.h"
++#include "absl/strings/string_view.h"
++#include "quiche/http2/hpack/huffman/huffman_spec_tables.h"
+ #include "quiche/common/platform/api/quiche_logging.h"
+ #include "quiche/common/quiche_endian.h"
+ 
+@@ -310,6 +316,295 @@ constexpr ShortCodeInfo kShortCodeTable[kShortCodeTableSize] = {
+     {0x5a, 8},                                   // 0b11111101 ('Z')
+ };
+ 
++constexpr int kLookupBits = 12;
++
++// Returns the symbol whose code starts at the top bit of the low kLookupBits
++// bits of `bits`, or {0, 0} if the code is longer.
++constexpr ShortCodeInfo LookupCode(uint32_t bits) {
++  const uint32_t short_code = (bits >> (kLookupBits - 8)) & 0xff;
++  if (short_code < kShortCodeTableSize) {
++    return kShortCodeTable[short_code];
++  }
++  struct CodeRange {
++    uint32_t first_code;
++    uint32_t end_code;
++    uint8_t length;
++    uint8_t first_canonical;
++  };
++  constexpr CodeRange kRanges[] = {{0b1111111000, 0b1111111101, 10, 74},
++                                   {0b11111111010, 0b11111111101, 11, 79},
++                                   {0b111111111010, 0b111111111100, 12, 82}};
++  for (const CodeRange& range : kRanges) {
++    const uint32_t code =
++        (bits & ((1 << kLookupBits) - 1)) >> (kLookupBits - range.length);
++    if (code >= range.first_code && code < range.end_code) {
++      return {kCanonicalToSymbol[range.first_canonical + code -
++                                 range.first_code],
++              range.length};
++    }
++  }
++  return {0, 0};
++}
++
++// What the next kLookupBits bits of the input decode to, in a single word:
++//   bits 0 to 5:   the length of all the codes, 0 if the first one is longer
++//   bits 8 to 9:   the number of symbols, at most two
++//   bits 16 to 31: the symbols, starting with the lower byte
++constexpr uint32_t kLengthMask = 0x3f;
++constexpr std::array<uint32_t, 1 << kLookupBits> MakeLookupTable() {
++  std::array<uint32_t, 1 << kLookupBits> table = {};
++  for (uint32_t bits = 0; bits < table.size(); ++bits) {
++    const ShortCodeInfo first = LookupCode(bits);
++    if (first.length == 0) {
++      continue;
++    }
++    table[bits] = uint32_t{first.symbol} << 16 | 1 << 8 | first.length;
++    const ShortCodeInfo second = LookupCode(bits << first.length);
++    if (second.length != 0 && first.length + second.length <= kLookupBits) {
++      table[bits] += uint32_t{second.symbol} << 24 | 1 << 8 | second.length;
++    }
++  }
++  return table;
++}
++
++constexpr std::array<uint32_t, 1 << kLookupBits> kLookupTable =
++    MakeLookupTable();
++
++// A position in the input, and the place for the symbols that start there. All
++// methods are inlined, because a cursor only stays in registers if nothing takes
++// its address.
++struct Cursor {
++  // Loads at least 56 bits. There must be eight bytes to read.
++  ABSL_ATTRIBUTE_ALWAYS_INLINE void Refill() {
++    uint64_t loaded;
++    std::memcpy(&loaded, in, sizeof(loaded));
++    bits |= quiche::QuicheEndian::NetToHost64(loaded) >> count;
++    in += static_cast<uint32_t>(63 - count) / 8;
++    count |= 56;
++  }
++
++  // Decodes one or two symbols, or nothing if the next code is a long one.
++  // Returns the entry of the table and leaves it to the caller to update `count`.
++  ABSL_ATTRIBUTE_ALWAYS_INLINE uint32_t DecodeShort() {
++    const uint32_t entry = kLookupTable[bits >> (64 - kLookupBits)];
++    out[0] = static_cast<char>(entry >> 16);
++    out[1] = static_cast<char>(entry >> 24);
++    out += (entry >> 8) & 3;
++    bits <<= entry & kLengthMask;
++    return entry;
++  }
++
++  // Decodes up to eight symbols with at most 48 bits. Returns false if it got to
++  // a code that is longer than kLookupBits.
++  ABSL_ATTRIBUTE_ALWAYS_INLINE bool DecodeShortCodes() {
++    uint32_t lengths = DecodeShort();
++    lengths += DecodeShort();
++    lengths += DecodeShort();
++    const uint32_t last = DecodeShort();
++    count -= (lengths + last) & kLengthMask;
++    return (last & kLengthMask) != 0;
++  }
++
++  // Decodes the next symbol if its code is longer than kLookupBits. Returns
++  // false for EOS, which must not be encoded.
++  ABSL_ATTRIBUTE_ALWAYS_INLINE bool DecodeLongCode() {
++    if ((kLookupTable[bits >> (64 - kLookupBits)] & kLengthMask) != 0) {
++      return true;
++    }
++    const HuffmanCode code_prefix = bits >> kExtraAccumulatorBitCount;
++    const PrefixInfo prefix_info = PrefixToInfo(code_prefix);
++    const uint32_t canonical = prefix_info.DecodeToCanonical(code_prefix);
++    if (canonical >= 256) {
++      return false;
++    }
++    *out++ = static_cast<char>(kCanonicalToSymbol[canonical]);
++    bits <<= prefix_info.code_length;
++    count -= prefix_info.code_length;
++    return true;
++  }
++
++  // The number of bits from `start` to the next code. May be negative.
++  ABSL_ATTRIBUTE_ALWAYS_INLINE ptrdiff_t BitsAfter(const char* start) const {
++    return (in - start) * 8 - count;
++  }
++
++  // The next byte to load.
++  const char* in;
++  char* out;
++  // The bits before `in`, starting at the highest one. At least the first
++  // `count` are valid. Any others are zero or already have the right value.
++  uint64_t bits = 0;
++  int count = 0;
++};
++
++constexpr uint64_t kOnes = ~uint64_t{0};
++
++// Returns the `size` < 8 bytes at `in`, followed by ones.
++uint64_t LoadAndPad(const char* in, size_t size) {
++  const auto load = [](const char* data) -> uint64_t {
++    uint32_t loaded;
++    std::memcpy(&loaded, data, sizeof(loaded));
++    return quiche::QuicheEndian::NetToHost32(loaded);
++  };
++  const auto byte = [in](size_t i) -> uint64_t {
++    return uint64_t{static_cast<uint8_t>(in[i])} << (56 - 8 * i);
++  };
++  if (size >= 4) {
++    return load(in) << 32 | load(in + size - 4) << (64 - 8 * size) |
++           kOnes >> (8 * size);
++  }
++  if (size > 0) {
++    return byte(0) | byte(size / 2) | byte(size - 1) | kOnes >> (8 * size);
++  }
++  return kOnes;
++}
++
++// Decodes from `start` to `end`, the end of the string. Returns the size of
++// everything since `output`, or nullopt if the encoding is not valid.
++std::optional<size_t> DecodeToEnd(Cursor start, const char* end,
++                                  const char* output) {
++  // Unlike a parameter of this size, a local variable stays in registers.
++  Cursor cursor = start;
++  while (end - cursor.in >= 8) {
++    cursor.Refill();
++    if (cursor.DecodeShortCodes()) {
++      continue;
++    }
++    if (end - cursor.in < 8) {
++      break;
++    }
++    cursor.Refill();
++    if (!cursor.DecodeLongCode()) {
++      return std::nullopt;
++    }
++  }
++
++  // Load everything that is left, and `next` with what does not fit. Both are
++  // filled up with ones, which do not decode to anything by themselves. From
++  // here on, `count` is the number of bits before the end of the string.
++  const size_t size = end - cursor.in;
++  const uint64_t rest = LoadAndPad(cursor.in, size);
++  cursor.bits |= rest >> cursor.count;
++  uint64_t next = cursor.count == 0 ? kOnes
++                                    : rest << (64 - cursor.count) |
++                                          kOnes >> cursor.count;
++  cursor.count += static_cast<int>(8 * size);
++  while (true) {
++    const int count = cursor.count;
++    if (!cursor.DecodeShortCodes()) {
++      if (cursor.count < 8) {
++        // A negative number means that the last code is not complete.
++        if (cursor.count < 0) {
++          return std::nullopt;
++        }
++        return cursor.out - output;
++      }
++      if (cursor.count == count && !cursor.DecodeLongCode()) {
++        return std::nullopt;
++      }
++    }
++    const int used = count - cursor.count;
++    cursor.bits |= next >> 1 >> (63 - used);
++    next = next << used | ~(kOnes << used);
++  }
++}
++
++// From this size on, it pays off to decode a string in parts.
++constexpr size_t kMinSizeForParts = 40;
++constexpr size_t kPartOverlap = 8;
++// The most that DecodeShortCodes() and DecodeLongCode() write together.
++constexpr ptrdiff_t kMaxStepOutput = 10;
++
++// Decodes three parts of the input at the same time. A single cursor leaves most
++// of the CPU idle, as every lookup has to wait for the length of the code before.
++//
++// The cursors of the last two parts start in the middle of some code and decode
++// garbage first. But sooner or later they get to the start of a real code, and
++// from there on everything is right. This usually takes only a few symbols.
++// Therefore each cursor goes on for a bit after the end of its part, until it is
++// at a position where the next cursor has been, too.
++std::optional<size_t> DecodeInParts(absl::string_view input, char* output) {
++  const char* const end = input.data() + input.size();
++  const size_t part_size = (input.size() - kPartOverlap) / 3;
++  // A cursor stops less than 18 bytes after the end of its part. The rest is for
++  // kMaxStepOutput. MaxDecodedSize() takes this into account.
++  const size_t part_output_size = (part_size + 24) * 8 / 5;
++  const char* const starts[] = {input.data(), input.data() + part_size,
++                                input.data() + 2 * part_size};
++  char* const outputs[] = {output, output + part_output_size,
++                           output + 2 * part_output_size};
++
++  // Separate variables stay in registers.
++  Cursor first{starts[0], outputs[0]};
++  Cursor second{starts[1], outputs[1]};
++  Cursor third{starts[2], outputs[2]};
++  while (first.in < starts[1] + kPartOverlap &&
++         second.in < starts[2] + kPartOverlap && end - third.in >= 8) {
++    first.Refill();
++    second.Refill();
++    third.Refill();
++    const bool first_ok = first.DecodeShortCodes();
++    const bool second_ok = second.DecodeShortCodes();
++    const bool third_ok = third.DecodeShortCodes();
++    if (first_ok && second_ok && third_ok) {
++      continue;
++    }
++    if (end - second.in < 8 || end - third.in < 8) {
++      break;
++    }
++    first.Refill();
++    second.Refill();
++    third.Refill();
++    if (!first.DecodeLongCode() || !second.DecodeLongCode() ||
++        !third.DecodeLongCode()) {
++      // Either the input is not valid, or this was garbage.
++      return DecodeToEnd({input.data(), output}, end, output);
++    }
++  }
++
++  const Cursor cursors[] = {first, second, third};
++  Cursor joined = first;
++  for (int i = 1; i < 3; ++i) {
++    // The first symbol of this part that `joined` has not decoded, and the
++    // number of bits before it. As every symbol stands for one code, adding up
++    // the code lengths tells where the cursor of this part has been.
++    const char* next = outputs[i];
++    ptrdiff_t next_bit = 0;
++    while (true) {
++      const ptrdiff_t bit = joined.BitsAfter(starts[i]);
++      while (next_bit < bit && next != cursors[i].out) {
++        next_bit +=
++            HuffmanSpecTables::kCodeLengths[static_cast<uint8_t>(*next++)];
++      }
++      if (next_bit == bit) {
++        break;
++      }
++      if (next == cursors[i].out || next - joined.out < kMaxStepOutput ||
++          end - joined.in < 8) {
++        // They never meet, for example because all codes have five bits.
++        return DecodeToEnd(joined, end, output);
++      }
++      joined.Refill();
++      if (joined.DecodeShortCodes()) {
++        continue;
++      }
++      if (end - joined.in < 8) {
++        return DecodeToEnd(joined, end, output);
++      }
++      joined.Refill();
++      if (!joined.DecodeLongCode()) {
++        return std::nullopt;
++      }
++    }
++    const size_t size = cursors[i].out - next;
++    std::memmove(joined.out, next, size);
++    char* const out = joined.out + size;
++    joined = cursors[i];
++    joined.out = out;
++  }
++  return DecodeToEnd(joined, end, output);
++}
++
+ // Helper class to batch character append operations into a std::string buffer
+ // on the stack. Automatically flushes any unwritten bytes to the target output
+ // string on destruction.
+@@ -496,6 +791,15 @@ bool HpackHuffmanDecoder::Decode(absl::string_view input, std::string* output) {
+   }
+ }
+ 
++std::optional<size_t> HpackHuffmanDecoder::DecodeAll(absl::string_view input,
++                                                     char* output) {
++  if (input.size() < kMinSizeForParts) {
++    return DecodeToEnd({input.data(), output}, input.data() + input.size(),
++                       output);
++  }
++  return DecodeInParts(input, output);
++}
++
+ std::string HpackHuffmanDecoder::DebugString() const {
+   return bit_buffer_.DebugString();
+ }
+diff --git a/quiche/http2/hpack/huffman/hpack_huffman_decoder.h b/quiche/http2/hpack/huffman/hpack_huffman_decoder.h
+index 910aba5..ba098ad 100644
+--- a/quiche/http2/hpack/huffman/hpack_huffman_decoder.h
++++ b/quiche/http2/hpack/huffman/hpack_huffman_decoder.h
+@@ -16,6 +16,7 @@
+ 
+ #include <cstdint>
+ #include <iosfwd>
++#include <optional>
+ #include <string>
+ 
+ #include "absl/strings/string_view.h"
+@@ -118,6 +119,19 @@ class QUICHE_EXPORT HpackHuffmanDecoder {
+     return bit_buffer_.InputProperlyTerminated();
+   }
+ 
++  // The size of the output that DecodeAll() needs for `encoded_size` bytes of
++  // input. The shortest codes have 5 bits. Long strings are decoded in three
++  // parts, with room for 24 more bytes after each of the first two.
++  static constexpr size_t MaxDecodedSize(size_t encoded_size) {
++    return (encoded_size + 2 * 24 + 4) * 8 / 5;
++  }
++
++  // Decodes a complete Huffman encoded string without an instance. `output`
++  // must have room for MaxDecodedSize(input.size()) bytes. Returns the size of
++  // the decoded string, or nullopt if the encoding is not valid or not properly
++  // terminated.
++  static std::optional<size_t> DecodeAll(absl::string_view input, char* output);
++
+   std::string DebugString() const;
+ 
+  private:
+diff --git a/quiche/http2/hpack/huffman/hpack_huffman_decoder_test.cc b/quiche/http2/hpack/huffman/hpack_huffman_decoder_test.cc
+index 2c1640f..2f563cd 100644
+--- a/quiche/http2/hpack/huffman/hpack_huffman_decoder_test.cc
++++ b/quiche/http2/hpack/huffman/hpack_huffman_decoder_test.cc
+@@ -6,14 +6,20 @@
+ 
+ // Tests of HpackHuffmanDecoder and HuffmanBitBuffer.
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <iostream>
++#include <memory>
++#include <optional>
+ #include <string>
+ 
+ #include "absl/base/macros.h"
+ #include "absl/strings/escaping.h"
++#include "absl/strings/string_view.h"
+ #include "quiche/http2/decoder/decode_buffer.h"
+ #include "quiche/http2/decoder/decode_status.h"
++#include "quiche/http2/hpack/huffman/hpack_huffman_encoder.h"
++#include "quiche/http2/test_tools/http2_random.h"
+ #include "quiche/http2/test_tools/random_decoder_test_base.h"
+ #include "quiche/common/platform/api/quiche_expect_bug.h"
+ #include "quiche/common/platform/api/quiche_test.h"
+@@ -293,6 +299,116 @@ TEST_F(HpackHuffmanDecoderTest, SpecResponseExamples) {
+   }
+ }
+ 
++// What the incremental decoder makes of a complete string.
++std::optional<std::string> DecodeIncrementally(absl::string_view encoded) {
++  HpackHuffmanDecoder decoder;
++  std::string output;
++  if (!decoder.Decode(encoded, &output) || !decoder.InputProperlyTerminated()) {
++    return std::nullopt;
++  }
++  return output;
++}
++
++// Uses allocations of the exact size, so that sanitizers notice any access
++// beyond them.
++std::optional<std::string> DecodeAll(absl::string_view encoded) {
++  const std::unique_ptr<char[]> input(new char[encoded.size()]);
++  std::copy(encoded.begin(), encoded.end(), input.get());
++  const std::unique_ptr<char[]> output(
++      new char[HpackHuffmanDecoder::MaxDecodedSize(encoded.size())]);
++  const std::optional<size_t> size = HpackHuffmanDecoder::DecodeAll(
++      absl::string_view(input.get(), encoded.size()), output.get());
++  if (!size.has_value()) {
++    return std::nullopt;
++  }
++  return std::string(output.get(), *size);
++}
++
++std::string Encode(absl::string_view plain) {
++  std::string encoded;
++  HuffmanEncode(plain, HuffmanSize(plain), &encoded);
++  return encoded;
++}
++
++class DecodeAllTest : public ::testing::TestWithParam<std::string> {
++ protected:
++  std::string RandomText(size_t size) {
++    return random_.RandStringWithAlphabet(static_cast<int>(size), GetParam());
++  }
++
++  Http2Random random_;
++};
++
++INSTANTIATE_TEST_SUITE_P(
++    Alphabets, DecodeAllTest,
++    ::testing::Values(
++        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
++        // A UUID.
++        "0123456789abcdef-",
++        // Codes of five bits, which are the shortest ones.
++        "012aceiost",
++        // Two cursors in strings like these are never in step if they do not
++        // start at the same bit of a code.
++        "0", "a", "X",
++        // Codes of five and thirty bits.
++        "a\n\r\x16",
++        // Codes that do not fit into the lookup table.
++        "{}|~^`<>\\\x01\xff", "aeiou019{}|~^<>\\\""));
++
++TEST_P(DecodeAllTest, AllSizes) {
++  for (size_t size = 0; size < 400; ++size) {
++    const std::string plain = RandomText(size);
++    ASSERT_EQ(DecodeAll(Encode(plain)), plain);
++  }
++}
++
++TEST_P(DecodeAllTest, LongStrings) {
++  for (int i = 0; i < 50; ++i) {
++    const std::string plain = RandomText(random_.Uniform(20000));
++    ASSERT_EQ(DecodeAll(Encode(plain)), plain);
++  }
++}
++
++TEST_P(DecodeAllTest, AgreesWithIncrementalDecoderOnInvalidInput) {
++  int rejected = 0;
++  for (int i = 0; i < 5000; ++i) {
++    std::string encoded = Encode(RandomText(1 + random_.Uniform(300)));
++    switch (random_.Uniform(5)) {
++      case 0:
++        encoded.resize(random_.Uniform(encoded.size()));
++        break;
++      case 1:
++        encoded[random_.Uniform(encoded.size())] ^= 1 << random_.Uniform(8);
++        break;
++      case 2:
++        encoded[random_.Uniform(encoded.size())] = '\xff';
++        break;
++      case 3:
++        encoded.push_back('\xff');
++        break;
++      default:
++        // EOS.
++        encoded.insert(random_.Uniform(encoded.size()), "\xff\xff\xff\xff");
++    }
++    const std::optional<std::string> expected = DecodeIncrementally(encoded);
++    rejected += expected.has_value() ? 0 : 1;
++    ASSERT_EQ(DecodeAll(encoded), expected)
++        << absl::BytesToHexString(encoded);
++  }
++  EXPECT_GT(rejected, 1000);
++}
++
++TEST_P(DecodeAllTest, MixedWithOtherText) {
++  for (int i = 0; i < 300; ++i) {
++    // The codes of one part may be much longer than those of the others.
++    std::string plain = random_.RandString(random_.Uniform(200));
++    plain.insert(random_.Uniform(plain.size() + 1),
++                 RandomText(random_.Uniform(200)));
++    plain.append(RandomText(random_.Uniform(200)));
++    ASSERT_EQ(DecodeAll(Encode(plain)), plain);
++  }
++}
++
+ }  // namespace
+ }  // namespace test
+ }  // namespace http2
+diff --git a/quiche/http2/hpack/huffman/hpack_huffman_encoder.cc b/quiche/http2/hpack/huffman/hpack_huffman_encoder.cc
+index 3db4cae..895f66c 100644
+--- a/quiche/http2/hpack/huffman/hpack_huffman_encoder.cc
++++ b/quiche/http2/hpack/huffman/hpack_huffman_encoder.cc
+@@ -10,6 +10,7 @@
+ #include <limits>
+ #include <string>
+ 
++#include "absl/base/attributes.h"
+ #include "absl/strings/string_view.h"
+ #include "quiche/http2/hpack/huffman/huffman_spec_tables.h"
+ #include "quiche/common/platform/api/quiche_logging.h"
+@@ -19,10 +20,86 @@ namespace http2 {
+ 
+ namespace {
+ 
+-void FlushAccumulator(uint64_t accumulator, size_t to_write, char* dest) {
+-  const uint32_t word = static_cast<uint32_t>(accumulator >> 32);
+-  const uint32_t net_word = quiche::QuicheEndian::HostToNet32(word);
+-  std::memcpy(dest, &net_word, to_write);
++// One or more codes, starting at the highest bit. All bits after them are zero.
++struct Codes {
++  uint64_t bits;
++  uint32_t length;
++};
++
++ABSL_ATTRIBUTE_ALWAYS_INLINE inline Codes CodeOf(char c) {
++  const uint8_t symbol = static_cast<uint8_t>(c);
++  return {uint64_t{HuffmanSpecTables::kLeftCodes[symbol]} << 32,
++          HuffmanSpecTables::kCodeLengths[symbol]};
++}
++
++// The codes must have less than 64 bits together.
++ABSL_ATTRIBUTE_ALWAYS_INLINE inline Codes Join(Codes first, Codes second) {
++  return {first.bits | second.bits >> first.length,
++          first.length + second.length};
++}
++
++// Writes eight bytes at a time and moves on by those that are complete. All
++// methods are inlined, so that the members stay in registers.
++class CodeWriter {
++ public:
++  ABSL_ATTRIBUTE_ALWAYS_INLINE explicit CodeWriter(char* output)
++      : output_(output) {}
++
++  // Appends up to 56 bits.
++  ABSL_ATTRIBUTE_ALWAYS_INLINE void Append(Codes codes) {
++    bits_ |= codes.bits >> length_;
++    length_ += codes.length;
++    const uint64_t bytes = quiche::QuicheEndian::HostToNet64(bits_);
++    std::memcpy(output_, &bytes, sizeof(bytes));
++    output_ += length_ / 8;
++    bits_ <<= length_ / 8 * 8;
++    length_ %= 8;
++  }
++
++  // Fills up the last byte with ones, which are the start of the EOS code.
++  ABSL_ATTRIBUTE_ALWAYS_INLINE void Pad() {
++    if (length_ > 0) {
++      *output_++ = static_cast<char>(bits_ >> 56 | 0xff >> length_);
++    }
++  }
++
++  // The end of the complete bytes.
++  ABSL_ATTRIBUTE_ALWAYS_INLINE const char* output() const { return output_; }
++
++ private:
++  char* output_;
++  // The start of the next byte, less than eight bits.
++  uint64_t bits_ = 0;
++  uint32_t length_ = 0;
++};
++
++// Returns the size of the encoding, or `max_size` or more if it does not fit.
++// Writes up to kHuffmanEncodeSlack bytes after `max_size`.
++size_t Encode(absl::string_view input, size_t max_size, char* const output) {
++  const char* in = input.data();
++  const char* const end = in + input.size();
++  const char* const limit = output + max_size;
++  CodeWriter writer(output);
++  while (end - in >= 4) {
++    const Codes first = Join(CodeOf(in[0]), CodeOf(in[1]));
++    const Codes second = Join(CodeOf(in[2]), CodeOf(in[3]));
++    if (first.length + second.length <= 56) {
++      writer.Append(Join(first, second));
++    } else {
++      for (int i = 0; i < 4; ++i) {
++        writer.Append(CodeOf(in[i]));
++      }
++    }
++    in += 4;
++    if (writer.output() >= limit) {
++      return writer.output() - output;
++    }
++  }
++  while (in != end) {
++    writer.Append(CodeOf(*in++));
++  }
++  writer.Pad();
++  return writer.output() - output;
+ }
+ 
+ }  // namespace
+@@ -41,111 +118,25 @@ size_t HuffmanSize(absl::string_view plain) {
+ 
+ void HuffmanEncode(absl::string_view input, size_t encoded_size,
+                    std::string* output) {
+-  // Uses the 64-bit accumulator path for inputs >= 25 bytes. For smaller
+-  // inputs, the overhead outweighs the benefits, causing a regression.
+-  if (input.size() >= 25) {
+-    const size_t original_size = output->size();
+-    // The destination must be large enough to contain the original `output` as
+-    // well as the new encoded data.
+-    const size_t final_size = original_size + encoded_size;
+-    // Reserve an extra four bytes to avoid accessing unallocated memory (even
+-    // though it would only be OR'd with zeros and thus not modified).
+-    output->resize(final_size + sizeof(uint32_t), 0);
+-
+-    char* dest = output->data() + original_size;
+-    // Maintains the bits to be written. The next code is shifted and OR'd
+-    // into the accumulator.
+-    uint64_t accumulator = 0;
+-    // Number of bits currently in the accumulator.
+-    int count = 0;
+-
+-    for (const uint8_t c : input) {
+-      const uint32_t left_code = HuffmanSpecTables::kLeftCodes[c];
+-      const uint8_t len = HuffmanSpecTables::kCodeLengths[c];
+-      // Shifts the 32-bit left-aligned code to the right by the current bit
+-      // count and merges it into the 64-bit accumulator.
+-      accumulator |= (static_cast<uint64_t>(left_code) << 32) >> count;
+-      count += len;
+-      // When the accumulator has at least 32 bits, flushes them as a 32-bit
+-      // big-endian word.
+-      if (count >= 32) {
+-        FlushAccumulator(accumulator, sizeof(uint32_t), dest);
+-        dest += sizeof(uint32_t);
+-        accumulator <<= 32;
+-        count -= 32;
+-      }
+-    }
+-
+-    // Writes the remaining bits (up to 31 bits).
+-    if (count > 0) {
+-      // HPACK requires end-of-stream padding to be 1s.
+-      accumulator |= (~0ULL >> count);
+-      const size_t remaining_bytes = (count + 7) / 8;
+-      FlushAccumulator(accumulator, remaining_bytes, dest);
+-    }
+-
+-    output->resize(final_size);
+-    return;
+-  }
+-
+   const size_t original_size = output->size();
+-  // The destination must be large enough to contain the original `output` as
+-  // well as the new encoded data.
+-  const size_t final_size = original_size + encoded_size;
+-  // Reserve an extra four bytes to avoid accessing unallocated memory (even
+-  // though it would only be OR'd with zeros and thus not modified).
+-  output->resize(final_size + sizeof(uint32_t), 0);
+-
+-  // Pointer to first appended byte.
+-  char* const first = &*output->begin() + original_size;
+-  size_t bit_counter = 0;
+-  for (uint8_t c : input) {
+-    // Align the Huffman code to byte boundaries as it needs to be written.
+-    // The longest Huffman code is 30 bits long, and it can be shifted by up to
+-    // 7 bits, requiring 37 bits in total.  The most significant 25 bits and
+-    // least significant 2 bits of |code| are always zero.
+-    uint64_t code = static_cast<uint64_t>(HuffmanSpecTables::kLeftCodes[c])
+-                    << (8 - (bit_counter % 8));
+-    // The byte where the first bit of |code| needs to be written.
+-    char* const current = first + (bit_counter / 8);
+-
+-    bit_counter += HuffmanSpecTables::kCodeLengths[c];
+-
+-    *current |= code >> 32;
+-
+-    // Do not check if this write is zero before executing it, because with
+-    // uniformly random shifts and an ideal random input distribution
+-    // corresponding to the Huffman tree it would only be zero in 29% of the
+-    // cases.
+-    *(current + 1) |= (code >> 24) & 0xff;
+-
+-    // Continue to next input character if there is nothing else to write.
+-    // (If next byte is zero, then rest must also be zero.)
+-    if ((code & 0xff0000) == 0) {
+-      continue;
+-    }
+-    *(current + 2) |= (code >> 16) & 0xff;
+-
+-    // Continue to next input character if there is nothing else to write.
+-    // (If next byte is zero, then rest must also be zero.)
+-    if ((code & 0xff00) == 0) {
+-      continue;
+-    }
+-    *(current + 3) |= (code >> 8) & 0xff;
+-
+-    // Do not check if this write is zero, because the check would probably be
+-    // as expensive as the write.
+-    *(current + 4) |= code & 0xff;
+-  }
+-
+-  QUICHE_DCHECK_EQ(encoded_size, (bit_counter + 7) / 8);
++  output->resize(original_size + encoded_size + kHuffmanEncodeSlack);
++  const size_t size =
++      Encode(input, encoded_size + 1, output->data() + original_size);
++  QUICHE_DCHECK_EQ(size, encoded_size);
++  output->resize(original_size + encoded_size);
++}
+ 
+-  // EOF
+-  if (bit_counter % 8 != 0) {
+-    *(first + encoded_size - 1) |= 0xff >> (bit_counter & 7);
++size_t HuffmanEncodeIfShorter(absl::string_view input, char* output) {
++  // Computing the size is cheaper than encoding. Most long strings that do not
++  // get shorter show that at their start.
++  constexpr size_t kSampleSize = 16;
++  if (input.size() >= 8 * kSampleSize &&
++      HuffmanSize(input.substr(0, kSampleSize)) >= kSampleSize &&
++      HuffmanSize(input) >= input.size()) {
++    return 0;
+   }
+-
+-  output->resize(final_size);
++  const size_t size = Encode(input, input.size(), output);
++  return size < input.size() ? size : 0;
+ }
+ 
+ }  // namespace http2
+diff --git a/quiche/http2/hpack/huffman/hpack_huffman_encoder.h b/quiche/http2/hpack/huffman/hpack_huffman_encoder.h
+index 40daa4f..c8c0e12 100644
+--- a/quiche/http2/hpack/huffman/hpack_huffman_encoder.h
++++ b/quiche/http2/hpack/huffman/hpack_huffman_encoder.h
+@@ -26,6 +26,15 @@ QUICHE_EXPORT size_t HuffmanSize(absl::string_view plain);
+ QUICHE_EXPORT void HuffmanEncode(absl::string_view input, size_t encoded_size,
+                                  std::string* output);
+ 
++// How much the functions below may write after the end of the encoding.
++inline constexpr size_t kHuffmanEncodeSlack = 32;
++
++// Encodes `input` in a single pass if that makes it shorter, and returns the
++// size of the encoding. Returns 0 otherwise. `output` must have room for
++// input.size() + kHuffmanEncodeSlack bytes.
++QUICHE_EXPORT size_t HuffmanEncodeIfShorter(absl::string_view input,
++                                            char* output);
++
+ }  // namespace http2
+ 
+ #endif  // QUICHE_HTTP2_HPACK_HUFFMAN_HPACK_HUFFMAN_ENCODER_H_
+diff --git a/quiche/http2/hpack/huffman/hpack_huffman_encoder_test.cc b/quiche/http2/hpack/huffman/hpack_huffman_encoder_test.cc
+index d6774cf..1883a8b 100644
+--- a/quiche/http2/hpack/huffman/hpack_huffman_encoder_test.cc
++++ b/quiche/http2/hpack/huffman/hpack_huffman_encoder_test.cc
+@@ -120,5 +120,35 @@ TEST(HuffmanEncoderTest, AppendToOutput) {
+   EXPECT_EQ(expected_encoding, buffer);
+ }
+ 
++TEST(HuffmanEncoderTest, EncodeIfShorter) {
++  std::string all_bytes;
++  for (int c = 0; c < 256; ++c) {
++    all_bytes.push_back(static_cast<char>(c));
++  }
++  const std::string strings[] = {"",
++                                 "a",
++                                 "aa",
++                                 "www.example.com",
++                                 std::string(300, '0'),
++                                 std::string(300, 'X'),
++                                 std::string(300, '\n'),
++                                 "{\"id\": 17}",
++                                 all_bytes,
++                                 std::string(1000, 'e') + all_bytes,
++                                 all_bytes + std::string(1000, 'e')};
++  for (const std::string& plain : strings) {
++    for (size_t size = plain.size(); size > 0 && plain.size() - size < 20;
++         --size) {
++      const absl::string_view input(plain.data(), size);
++      std::string expected;
++      HuffmanEncode(input, HuffmanSize(input), &expected);
++      std::string encoded(size + kHuffmanEncodeSlack, '-');
++      encoded.resize(HuffmanEncodeIfShorter(input, encoded.data()));
++      EXPECT_EQ(encoded, expected.size() < size ? expected : "")
++          << absl::CEscape(input);
++    }
++  }
++}
++
+ }  // namespace
+ }  // namespace http2
