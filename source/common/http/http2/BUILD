@@ -124,6 +124,7 @@ envoy_cc_library(
     deps = [
         ":codec_stats_lib",
         "//envoy/network:connection_interface",
+        "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",
         "//source/common/common:dump_state_utils",
         "//source/common/http:status_lib",

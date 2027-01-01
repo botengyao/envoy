@@ -11,9 +11,9 @@ ProtocolConstraints::ProtocolConstraints(
     CodecStats& stats, const envoy::config::core::v3::Http2ProtocolOptions& http2_options,
     bool use_active_streams_for_limits)
     : stats_(stats), max_outbound_frames_(http2_options.max_outbound_frames().value()),
-      frame_buffer_releasor_([this]() { releaseOutboundFrame(); }),
+      frame_buffer_releasor_(*this, /*control_frames=*/false),
       max_outbound_control_frames_(http2_options.max_outbound_control_frames().value()),
-      control_frame_buffer_releasor_([this]() { releaseOutboundControlFrame(); }),
+      control_frame_buffer_releasor_(*this, /*control_frames=*/true),
       max_consecutive_inbound_frames_with_empty_payload_(
           http2_options.max_consecutive_inbound_frames_with_empty_payload().value()),
       max_inbound_priority_frames_per_stream_(
@@ -22,7 +22,7 @@ ProtocolConstraints::ProtocolConstraints(
           http2_options.max_inbound_window_update_frames_per_data_frame_sent().value()),
       use_active_streams_for_limits_(use_active_streams_for_limits) {}
 
-ProtocolConstraints::ReleasorProc
+Buffer::DrainTracker&
 ProtocolConstraints::incrementOutboundFrameCount(bool is_outbound_flood_monitored_control_frame) {
   ++outbound_frames_;
   stats_.outbound_frames_active_.set(outbound_frames_);
@@ -34,17 +34,15 @@ ProtocolConstraints::incrementOutboundFrameCount(bool is_outbound_flood_monitore
                                                    : frame_buffer_releasor_;
 }
 
-void ProtocolConstraints::releaseOutboundFrame() {
-  ASSERT(outbound_frames_ >= 1);
-  --outbound_frames_;
+void ProtocolConstraints::releaseOutboundFrames(uint32_t count, bool control_frames) {
+  if (control_frames) {
+    ASSERT(outbound_control_frames_ >= count);
+    outbound_control_frames_ -= count;
+    stats_.outbound_control_frames_active_.set(outbound_control_frames_);
+  }
+  ASSERT(outbound_frames_ >= count);
+  outbound_frames_ -= count;
   stats_.outbound_frames_active_.set(outbound_frames_);
-}
-
-void ProtocolConstraints::releaseOutboundControlFrame() {
-  ASSERT(outbound_control_frames_ >= 1);
-  --outbound_control_frames_;
-  stats_.outbound_control_frames_active_.set(outbound_control_frames_);
-  releaseOutboundFrame();
 }
 
 Status ProtocolConstraints::checkOutboundFrameLimits() {

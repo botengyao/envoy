@@ -9,6 +9,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/buffer/watermark_buffer.h"
 #include "source/common/common/utility.h"
 #include "source/common/http/codes.h"
 #include "source/common/http/exception.h"
@@ -22,11 +23,13 @@
 #include "test/common/memory/memory_test_utility.h"
 #include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/http/mocks.h"
+#include "test/mocks/http/stream_reset_handler.h"
 #include "test/mocks/network/mocks.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
 #include "codec_impl_test_util.h"
@@ -4607,6 +4610,321 @@ TEST_P(Http2CodecImplTest, DataFrameWithPadding) {
   driveToCompletion();
   const Http::Status& status = server_wrapper_->status_;
   EXPECT_OK(status);
+}
+
+// Watermark callbacks run while the connection takes a frame, and may use the stream of that frame.
+class Http2CodecImplCallbackDuringWriteTest : public Http2CodecImplTest {
+protected:
+  void initialize() override {
+    Http2CodecImplTest::initialize();
+    HttpTestUtility::addDefaultHeaders(request_headers_);
+    request_headers_.setMethod("POST");
+    ON_CALL(client_connection_, write(_, _))
+        .WillByDefault([this](Buffer::Instance& data, bool) -> void {
+          server_wrapper_->buffer_.add(data);
+          runCallback();
+        });
+    ON_CALL(server_connection_, write(_, _))
+        .WillByDefault([this](Buffer::Instance& data, bool) -> void {
+          client_wrapper_->buffer_.add(data);
+          runCallback();
+        });
+  }
+
+  void runCallback() {
+    if (std::function<void()> callback = std::exchange(callback_, nullptr); callback != nullptr) {
+      callback();
+    }
+  }
+
+  static void sendData(StreamEncoder& encoder, const std::string& body, bool end_stream) {
+    Buffer::OwnedImpl data(body);
+    encoder.encodeData(data, end_stream);
+  }
+
+  // Runs once during the next write.
+  std::function<void()> callback_;
+  TestRequestHeaderMapImpl request_headers_;
+};
+
+// nghttp2 cannot send anything while it is sending a frame.
+INSTANTIATE_TEST_SUITE_P(Http2CodecImplCallbackDuringWriteTest,
+                         Http2CodecImplCallbackDuringWriteTest,
+                         ::testing::Combine(HTTP2SETTINGS_DEFAULT_COMBINE,
+                                            HTTP2SETTINGS_DEFAULT_COMBINE,
+                                            ::testing::Values(Http2Impl::Oghttp2)));
+
+TEST_P(Http2CodecImplCallbackDuringWriteTest, DataDuringRequestHeaders) {
+  initialize();
+  callback_ = [this]() { sendData(*request_encoder_, "first ", false); };
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers_, false));
+  sendData(*request_encoder_, "second", true);
+
+  std::string body;
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(request_decoder_, decodeData(_, _)).WillRepeatedly([&](Buffer::Instance& data, bool) {
+    body += data.toString();
+  });
+  driveToCompletion();
+  EXPECT_EQ("first second", body);
+}
+
+TEST_P(Http2CodecImplCallbackDuringWriteTest, ResetDuringRequestHeaders) {
+  initialize();
+  callback_ = [this]() {
+    request_encoder_->getStream().resetStream(StreamResetReason::LocalReset);
+  };
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers_, false));
+
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(server_stream_callbacks_, onResetStream(StreamResetReason::RemoteReset, _));
+  driveToCompletion();
+}
+
+TEST_P(Http2CodecImplCallbackDuringWriteTest, DataDuringResponseHeaders) {
+  initialize();
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers_, true));
+  driveToCompletion();
+
+  callback_ = [this]() { sendData(*response_encoder_, "first ", false); };
+  response_encoder_->encodeHeaders(TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  sendData(*response_encoder_, "second", true);
+
+  std::string body;
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  EXPECT_CALL(response_decoder_, decodeData(_, _))
+      .WillRepeatedly([&](Buffer::Instance& data, bool) { body += data.toString(); });
+  driveToCompletion();
+  EXPECT_EQ("first second", body);
+}
+
+// The callback runs after the first of two frames.
+TEST_P(Http2CodecImplCallbackDuringWriteTest, DataDuringLargeData) {
+  initialize();
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers_, true));
+  driveToCompletion();
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  response_encoder_->encodeHeaders(TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  driveToCompletion();
+
+  const std::string large(20000, 'a');
+  callback_ = [this]() { sendData(*response_encoder_, "second ", false); };
+  sendData(*response_encoder_, large, false);
+  sendData(*response_encoder_, "third", true);
+
+  std::string body;
+  EXPECT_CALL(response_decoder_, decodeData(_, _))
+      .WillRepeatedly([&](Buffer::Instance& data, bool) { body += data.toString(); });
+  driveToCompletion();
+  EXPECT_EQ(large + "second third", body);
+}
+
+MATCHER_P(HasBody, body, "") { return arg.toString() == body; }
+
+// Large payloads refer to the read buffer.
+class Http2CodecImplSharedPayloadTest : public Http2CodecImplTest {
+protected:
+  void initialize() override {
+    Http2CodecImplTest::initialize();
+    TestRequestHeaderMapImpl request_headers;
+    HttpTestUtility::addDefaultHeaders(request_headers);
+    request_headers.setMethod("POST");
+    EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+    EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+    driveToCompletion();
+  }
+
+  // Lets the server read everything that the client has sent from a single slice, and keeps the
+  // body.
+  void dispatchOneSlice() {
+    Buffer::OwnedImpl read_buffer;
+    const uint64_t length = server_wrapper_->buffer_.length();
+    Buffer::ReservationSingleSlice reservation = read_buffer.reserveSingleSlice(length);
+    server_wrapper_->buffer_.copyOut(0, length, reservation.slice().mem_);
+    reservation.commit(length);
+    server_wrapper_->buffer_.drain(length);
+    read_slice_ = read_buffer.frontSlice();
+    EXPECT_CALL(request_decoder_, decodeData(_, _))
+        .WillRepeatedly([this](Buffer::Instance& data, bool) { body_.move(data); });
+    EXPECT_OK(server_wrapper_->connection_->dispatch(read_buffer));
+    EXPECT_EQ(0, read_buffer.length());
+  }
+
+  // Returns how many bytes of the body are still in the slice that has been read last.
+  uint64_t sharedBytes() const {
+    const auto* const begin = static_cast<const char*>(read_slice_.mem_);
+    uint64_t shared{};
+    for (const Buffer::RawSlice& part : body_.getRawSlices()) {
+      const auto* const mem = static_cast<const char*>(part.mem_);
+      if (mem >= begin && mem < begin + read_slice_.len_) {
+        shared += part.len_;
+      }
+    }
+    return shared;
+  }
+
+  void sendData(const std::string& body) {
+    Buffer::OwnedImpl data(body);
+    request_encoder_->encodeData(data, false);
+    sent_ += body;
+  }
+
+  Buffer::RawSlice read_slice_;
+  Buffer::OwnedImpl body_;
+  std::string sent_;
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    Http2CodecImplSharedPayloadTest, Http2CodecImplSharedPayloadTest,
+    ::testing::Combine(HTTP2SETTINGS_DEFAULT_COMBINE, HTTP2SETTINGS_DEFAULT_COMBINE,
+                       ::testing::Values(Http2Impl::Nghttp2, Http2Impl::Oghttp2)));
+
+TEST_P(Http2CodecImplSharedPayloadTest, LargePayload) {
+  initialize();
+  sendData(std::string(100, 'a'));
+  sendData(std::string(9000, 'b'));
+  sendData(std::string(6000, 'c'));
+  dispatchOneSlice();
+  EXPECT_EQ(9000, sharedBytes());
+  // The payload is still valid, although the read buffer does not exist any more.
+  EXPECT_EQ(sent_, body_.toString());
+  body_.drain(5000);
+  EXPECT_EQ(sent_.substr(5000), body_.toString());
+}
+
+// These payloads would keep more memory alive than they need themselves.
+TEST_P(Http2CodecImplSharedPayloadTest, LessThanHalfOfSlice) {
+  initialize();
+  for (const char c : {'a', 'b', 'c'}) {
+    sendData(std::string(9000, c));
+  }
+  dispatchOneSlice();
+  EXPECT_EQ(0, sharedBytes());
+  EXPECT_EQ(sent_, body_.toString());
+}
+
+TEST_P(Http2CodecImplSharedPayloadTest, StreamDoesNotRead) {
+  initialize();
+  auto* process_buffered_data_callback =
+      new NiceMock<Event::MockSchedulableCallback>(&server_connection_.dispatcher_);
+  server_->getStream(1)->readDisable(true);
+  sendData(std::string(9000, 'a'));
+  dispatchOneSlice();
+  EXPECT_EQ(0, body_.length());
+  server_->getStream(1)->readDisable(false);
+  process_buffered_data_callback->invokeCallback();
+  EXPECT_EQ(sent_, body_.toString());
+  EXPECT_EQ(0, sharedBytes());
+}
+
+// Memory that belongs to someone else is given back before the read has been processed.
+TEST_P(Http2CodecImplSharedPayloadTest, ExternalSlice) {
+  initialize();
+  sendData(std::string(9000, 'a'));
+  const std::string bytes = server_wrapper_->buffer_.toString();
+  server_wrapper_->buffer_.drain(bytes.size());
+  bool released = false;
+  Buffer::BufferFragmentImpl fragment(
+      bytes.data(), bytes.size(),
+      [&released](const void*, size_t, const Buffer::BufferFragmentImpl*) { released = true; });
+  Buffer::OwnedImpl read_buffer;
+  read_buffer.addBufferFragment(fragment);
+  EXPECT_CALL(request_decoder_, decodeData(_, _)).WillOnce([&](Buffer::Instance& data, bool) {
+    EXPECT_FALSE(released);
+    body_.move(data);
+  });
+  EXPECT_OK(server_wrapper_->connection_->dispatch(read_buffer));
+  EXPECT_TRUE(released);
+  EXPECT_EQ(sent_, body_.toString());
+}
+
+// The account of a stream is charged for everything that it receives and sends.
+TEST_P(Http2CodecImplSharedPayloadTest, MemoryAccount) {
+  initialize();
+  envoy::config::overload::v3::BufferFactoryConfig config;
+  config.set_minimum_account_to_track_power_of_two(10);
+  Buffer::WatermarkBufferFactory factory(config);
+  MockStreamResetHandler reset_handler;
+  Buffer::BufferMemoryAccountSharedPtr account = factory.createAccount(reset_handler);
+  ASSERT_NE(nullptr, account);
+  const auto balance = [&account]() {
+    return static_cast<Buffer::BufferMemoryAccountImpl*>(account.get())->balance();
+  };
+  response_encoder_->getStream().setAccount(account);
+  sendData(std::string(12000, 'a'));
+  dispatchOneSlice();
+  EXPECT_EQ(0, sharedBytes());
+  EXPECT_EQ(sent_, body_.toString());
+  EXPECT_EQ(12288, balance());
+  body_.drain(body_.length());
+  EXPECT_EQ(0, balance());
+
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  response_encoder_->encodeHeaders(TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  driveToCompletion();
+  // The charge stays with the data until the connection has written it.
+  ON_CALL(server_connection_, write(_, _)).WillByDefault([this](Buffer::Instance& data, bool) {
+    client_wrapper_->buffer_.move(data);
+  });
+  Buffer::OwnedImpl data(std::string(8000, 'b'));
+  response_encoder_->encodeData(data, false);
+  EXPECT_LE(8192, balance());
+  EXPECT_CALL(response_decoder_, decodeData(HasBody(std::string(8000, 'b')), false));
+  driveToCompletion();
+  EXPECT_EQ(0, balance());
+  account->clearDownstream();
+}
+
+TEST_P(Http2CodecImplSharedPayloadTest, ReleasedByAnotherThread) {
+  initialize();
+  sendData(std::string(15000, 'a'));
+  auto body = std::make_unique<Buffer::OwnedImpl>();
+  Thread::ThreadPtr thread;
+  Buffer::OwnedImpl read_buffer;
+  const std::string bytes = server_wrapper_->buffer_.toString();
+  server_wrapper_->buffer_.drain(bytes.size());
+  read_buffer.appendSliceForTest(bytes);
+  EXPECT_CALL(request_decoder_, decodeData(_, _)).WillOnce([&](Buffer::Instance& data, bool) {
+    body->move(data);
+    thread = Thread::threadFactoryForTest().createThread([&body]() { body.reset(); });
+  });
+  EXPECT_OK(server_wrapper_->connection_->dispatch(read_buffer));
+  thread->join();
+  EXPECT_EQ(nullptr, body);
+}
+
+// The high watermark callback of a stream runs while encodeData() moves the data to its buffer.
+TEST_P(Http2CodecImplTest, DataFromHighWatermarkCallback) {
+  client_settings_.emplace(smallWindowHttp2Settings());
+  server_settings_.emplace(smallWindowHttp2Settings());
+  initialize();
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+  driveToCompletion();
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  response_encoder_->encodeHeaders(TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  driveToCompletion();
+
+  const std::string first(200000, 'a');
+  EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark()).WillOnce([&]() {
+    Buffer::OwnedImpl second("second");
+    response_encoder_->encodeData(second, false);
+  });
+  EXPECT_CALL(server_stream_callbacks_, onBelowWriteBufferLowWatermark()).Times(AnyNumber());
+  Buffer::OwnedImpl data(first);
+  response_encoder_->encodeData(data, false);
+  Buffer::OwnedImpl third("third");
+  response_encoder_->encodeData(third, true);
+
+  std::string body;
+  EXPECT_CALL(response_decoder_, decodeData(_, _))
+      .WillRepeatedly([&](Buffer::Instance& part, bool) { body += part.toString(); });
+  driveToCompletion();
+  EXPECT_EQ(first + "secondthird", body);
 }
 
 TEST_P(Http2CodecImplTest, EmptyDataFlood) {

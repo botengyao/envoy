@@ -95,6 +95,8 @@ public:
    */
   static bool reconstituteCrumbledCookies(const HeaderString& key, const HeaderString& value,
                                           HeaderString& cookies);
+  static bool reconstituteCrumbledCookies(absl::string_view key, absl::string_view value,
+                                          HeaderString& cookies);
 };
 
 class ConnectionImpl;
@@ -333,7 +335,7 @@ protected:
     virtual Status onBeginHeaders() PURE;
     virtual void advanceHeadersState() PURE;
     virtual HeadersState headersState() const PURE;
-    void saveHeader(HeaderString&& name, HeaderString&& value);
+    void saveHeader(absl::string_view name, absl::string_view value);
     void encodeHeadersBase(const HeaderMap& headers, bool end_stream);
     virtual void submitHeaders(const HeaderMap& headers, bool end_stream) PURE;
     void encodeTrailersBase(const HeaderMap& headers);
@@ -418,6 +420,9 @@ protected:
 
     void encodeDataHelper(Buffer::Instance& data, bool end_stream,
                           bool skip_encoding_empty_trailers);
+    // Writes the data without going through pending_send_data_ as long as nothing else has to be
+    // written first. Returns false if some of the data is left.
+    bool sendDataImmediately(Buffer::Instance& data, bool end_stream);
     // Called from either process_buffered_data_callback_.
     void processBufferedData();
 
@@ -451,6 +456,9 @@ protected:
     // See source/docs/flow_control.md for more information.
     Buffer::InstancePtr pending_recv_data_;
     Buffer::InstancePtr pending_send_data_;
+    // The source of outbound DATA frames during sendDataImmediately(), instead of
+    // pending_send_data_.
+    Buffer::Instance* immediate_send_data_{nullptr};
     HeaderMapPtr pending_trailers_to_encode_;
     std::unique_ptr<MetadataDecoder> metadata_decoder_;
     std::optional<StreamResetReason> deferred_reset_;
@@ -682,7 +690,7 @@ protected:
   // Same as getStream, but without the ASSERT.
   const StreamImpl* getStreamUnchecked(int32_t stream_id) const;
   StreamImpl* getStreamUnchecked(int32_t stream_id);
-  int saveHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value);
+  int saveHeader(StreamImpl& stream, absl::string_view name, absl::string_view value);
   void recordHistogramsForStream(StreamImpl& stream);
   int checkHeaderLimits(StreamImpl& stream);
 
@@ -818,9 +826,21 @@ protected:
 private:
   friend class Http2CodecImplTestFixture;
 
+  class SharedPayload;
+
+  // Returns true if frames can be written right away with the Send*() methods of the adapter.
+  bool canSendImmediately() const {
+    return use_oghttp2_library_ && !dispatching_ &&
+           connection_.state() != Network::Connection::State::Closed;
+  }
+
   virtual ConnectionCallbacks& callbacks() PURE;
   virtual Status onBeginHeaders(int32_t stream_id) PURE;
   int onData(int32_t stream_id, const uint8_t* data, size_t len);
+  // Adds a payload in the slice that is being dispatched to the received data of the stream without
+  // copying it. Returns false if the payload has to be copied.
+  bool sharePayload(StreamImpl& stream, const uint8_t* data, size_t length);
+  void releaseSharedPayload();
   Status onBeforeFrameReceived(int32_t stream_id, size_t length, uint8_t type, uint8_t flags);
   Status onPing(uint64_t opaque_data, bool is_ack);
   Status onBeginData(int32_t stream_id, size_t length, uint8_t flags, size_t padding);
@@ -831,7 +851,7 @@ private:
   int onFrameSend(int32_t stream_id, size_t length, uint8_t type, uint8_t flags,
                   uint32_t error_code);
   int onError(absl::string_view error);
-  virtual int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) PURE;
+  virtual int onHeader(StreamImpl& stream, absl::string_view name, absl::string_view value) PURE;
   int onInvalidFrame(int32_t stream_id, int error_code);
   // Pass through invoking with the actual stream.
   Status onStreamClose(int32_t stream_id, uint32_t error_code);
@@ -858,6 +878,10 @@ private:
 
   // Tracks the current slice we're processing in the dispatch loop.
   const Buffer::RawSlice* current_slice_ = nullptr;
+  // The buffer that is being dispatched. Its first slice is the current one.
+  Buffer::Instance* dispatched_data_{nullptr};
+  // Set if this owns the current slice, which is then no longer in dispatched_data_.
+  SharedPayload* shared_payload_{nullptr};
   // Streams that are pending deferred reset. Using an ordered map provides determinism in the rare
   // case where there are multiple streams waiting for deferred reset. The stream id is also used to
   // remove streams from the map when they are closed in order to avoid calls to resetStreamWorker
@@ -901,7 +925,7 @@ private:
   // ConnectionImpl
   ConnectionCallbacks& callbacks() override { return callbacks_; }
   Status onBeginHeaders(int32_t stream_id) override;
-  int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) override;
+  int onHeader(StreamImpl& stream, absl::string_view name, absl::string_view value) override;
   void dumpStreams(std::ostream& os, int indent_level) const override;
   StreamResetReason getMessagingErrorResetReason() const override;
   Http::ConnectionCallbacks& callbacks_;
@@ -927,7 +951,7 @@ private:
   // ConnectionImpl
   ConnectionCallbacks& callbacks() override { return callbacks_; }
   Status onBeginHeaders(int32_t stream_id) override;
-  int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) override;
+  int onHeader(StreamImpl& stream, absl::string_view name, absl::string_view value) override;
   std::optional<int> checkHeaderNameForUnderscores(absl::string_view header_name) override;
   StreamResetReason getMessagingErrorResetReason() const override {
     return StreamResetReason::LocalReset;
