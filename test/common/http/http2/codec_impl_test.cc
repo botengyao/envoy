@@ -4927,6 +4927,58 @@ TEST_P(Http2CodecImplTest, DataFromHighWatermarkCallback) {
   EXPECT_EQ(first + "secondthird", body);
 }
 
+TEST_P(Http2CodecImplTest, StreamBuffersCreatedWithStream) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.http2_create_stream_buffers_on_demand", "false"}});
+  initialize();
+  EXPECT_CALL(server_connection_.dispatcher_.buffer_factory_, createBuffer_(_, _, _)).Times(2);
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, true));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, true));
+  driveToCompletion();
+}
+
+TEST_P(Http2CodecImplTest, StreamBuffersOnDemand) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.http2_create_stream_buffers_on_demand", "true"}});
+  client_settings_.emplace(smallWindowHttp2Settings());
+  server_settings_.emplace(smallWindowHttp2Settings());
+  initialize();
+  auto& buffer_factory = server_connection_.dispatcher_.buffer_factory_;
+  EXPECT_CALL(buffer_factory, createBuffer_(_, _, _)).Times(0);
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  request_headers.setMethod("POST");
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveToCompletion();
+  EXPECT_CALL(response_decoder_, decodeHeaders_(_, false));
+  response_encoder_->encodeHeaders(TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  driveToCompletion();
+  testing::Mock::VerifyAndClearExpectations(&buffer_factory);
+
+  EXPECT_CALL(buffer_factory, createBuffer_(_, _, _));
+  Buffer::OwnedImpl request_body("request");
+  request_encoder_->encodeData(request_body, true);
+  EXPECT_CALL(request_decoder_, decodeData(HasBody("request"), true));
+  driveToCompletion();
+  testing::Mock::VerifyAndClearExpectations(&buffer_factory);
+
+  // The buffer has the same limit as if it had been there from the start.
+  EXPECT_CALL(buffer_factory, createBuffer_(_, _, _));
+  EXPECT_CALL(server_stream_callbacks_, onAboveWriteBufferHighWatermark());
+  const std::string large(200000, 'a');
+  Buffer::OwnedImpl response_body(large);
+  response_encoder_->encodeData(response_body, false);
+  EXPECT_CALL(server_stream_callbacks_, onBelowWriteBufferLowWatermark());
+  std::string received;
+  EXPECT_CALL(response_decoder_, decodeData(_, _))
+      .WillRepeatedly([&](Buffer::Instance& data, bool) { received += data.toString(); });
+  driveToCompletion();
+  EXPECT_EQ(large, received);
+}
+
 TEST_P(Http2CodecImplTest, EmptyDataFlood) {
   expect_buffered_data_on_teardown_ = true;
   Buffer::OwnedImpl data;

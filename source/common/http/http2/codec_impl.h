@@ -361,7 +361,7 @@ protected:
     void removeCallbacks(StreamCallbacks& callbacks) override { removeCallbacksHelper(callbacks); }
     void resetStream(StreamResetReason reason) override;
     void readDisable(bool disable) override;
-    uint32_t bufferLimit() const override { return pending_recv_data_->highWatermark(); }
+    uint32_t bufferLimit() const override { return buffer_limit_; }
     const Network::ConnectionInfoProvider& connectionInfoProvider() override {
       return parent_.connection_.connectionInfoProvider();
     }
@@ -387,8 +387,13 @@ protected:
     }
 
     void setWriteBufferWatermarks(uint32_t high_watermark) {
-      pending_recv_data_->setWatermarks(high_watermark);
-      pending_send_data_->setWatermarks(high_watermark);
+      buffer_limit_ = high_watermark;
+      if (pending_recv_data_.created()) {
+        pending_recv_data_->setWatermarks(high_watermark);
+      }
+      if (pending_send_data_.created()) {
+        pending_send_data_->setWatermarks(high_watermark);
+      }
     }
 
     // If the receive buffer encounters watermark callbacks, enable/disable reads on this stream.
@@ -399,6 +404,47 @@ protected:
     // The router and connection manager will propagate them on as appropriate.
     void pendingSendBufferHighWatermark();
     void pendingSendBufferLowWatermark();
+
+    // A watermark buffer that can be created when it is accessed for the first time. Most streams
+    // never hold back any data.
+    template <void (StreamImpl::*OnLowWatermark)(), void (StreamImpl::*OnHighWatermark)()>
+    class PendingData {
+    public:
+      explicit PendingData(StreamImpl& stream) : stream_(stream) {
+        if (!stream.parent_.create_stream_buffers_on_demand_) {
+          create();
+        }
+      }
+
+      bool created() const { return buffer_ != nullptr; }
+      uint64_t length() const { return created() ? buffer_->length() : 0; }
+      bool highWatermarkTriggered() const { return created() && buffer_->highWatermarkTriggered(); }
+
+      Buffer::Instance& operator*() {
+        if (!created()) {
+          create();
+          if (stream_.buffer_limit_ > 0) {
+            buffer_->setWatermarks(stream_.buffer_limit_);
+          }
+          if (stream_.buffer_memory_account_ != nullptr) {
+            buffer_->bindAccount(stream_.buffer_memory_account_);
+          }
+        }
+        return *buffer_;
+      }
+      Buffer::Instance* operator->() { return &**this; }
+
+    private:
+      void create() {
+        buffer_ = stream_.parent_.connection_.dispatcher().getWatermarkFactory().createBuffer(
+            [&stream = stream_]() -> void { (stream.*OnLowWatermark)(); },
+            [&stream = stream_]() -> void { (stream.*OnHighWatermark)(); },
+            []() -> void { /* TODO(adisuissa): Handle overflow watermark */ });
+      }
+
+      StreamImpl& stream_;
+      Buffer::InstancePtr buffer_;
+    };
 
     // Does any necessary WebSocket/Upgrade conversion, then passes the headers
     // to the decoder_.
@@ -415,7 +461,7 @@ protected:
 
     bool buffersOverrun() const { return read_disable_count_ > 0; }
     bool shouldAllowPeerAdditionalStreamWindow() const {
-      return !buffersOverrun() && !pending_recv_data_->highWatermarkTriggered();
+      return !buffersOverrun() && !pending_recv_data_.highWatermarkTriggered();
     }
 
     void encodeDataHelper(Buffer::Instance& data, bool end_stream,
@@ -452,10 +498,16 @@ protected:
     StreamInfo::BytesMeterSharedPtr bytes_meter_{std::make_shared<StreamInfo::BytesMeter>()};
 
     Buffer::BufferMemoryAccountSharedPtr buffer_memory_account_;
+    // High watermark of the two buffers below.
+    uint32_t buffer_limit_{0};
     // This buffer may accumulate data and be drained in scheduleProcessingOfBufferedData.
     // See source/docs/flow_control.md for more information.
-    Buffer::InstancePtr pending_recv_data_;
-    Buffer::InstancePtr pending_send_data_;
+    PendingData<&StreamImpl::pendingRecvBufferLowWatermark,
+                &StreamImpl::pendingRecvBufferHighWatermark>
+        pending_recv_data_{*this};
+    PendingData<&StreamImpl::pendingSendBufferLowWatermark,
+                &StreamImpl::pendingSendBufferHighWatermark>
+        pending_send_data_{*this};
     // The source of outbound DATA frames during sendDataImmediately(), instead of
     // pending_send_data_.
     Buffer::Instance* immediate_send_data_{nullptr};
@@ -514,7 +566,7 @@ protected:
   protected:
     // Http::MultiplexedStreamImplBase
     bool hasPendingData() override {
-      return pending_send_data_->length() > 0 || pending_trailers_to_encode_ != nullptr;
+      return pending_send_data_.length() > 0 || pending_trailers_to_encode_ != nullptr;
     }
     bool continueProcessingBufferedData() const {
       // We should stop processing buffered data if either
@@ -787,6 +839,8 @@ protected:
   const bool trailers_after_exhausted_window_ = false;
   // Latched value of the `http2_reject_pseudo_header_after_regular_header` runtime feature.
   const bool reject_pseudo_header_after_regular_header_ = false;
+  // Latched value of the `http2_create_stream_buffers_on_demand` runtime feature.
+  const bool create_stream_buffers_on_demand_ = false;
   // latched on client connections for `http2_exclude_upstream_local_resets_from_control_flood`
   bool exclude_local_resets_from_control_flood_ = false;
 

@@ -269,17 +269,9 @@ template <typename T> static T* removeConst(const void* object) {
 }
 
 ConnectionImpl::StreamImpl::StreamImpl(ConnectionImpl& parent, uint32_t buffer_limit)
-    : MultiplexedStreamImplBase(parent.connection_.dispatcher()), parent_(parent),
-      pending_recv_data_(parent_.connection_.dispatcher().getWatermarkFactory().createBuffer(
-          [this]() -> void { this->pendingRecvBufferLowWatermark(); },
-          [this]() -> void { this->pendingRecvBufferHighWatermark(); },
-          []() -> void { /* TODO(adisuissa): Handle overflow watermark */ })),
-      pending_send_data_(parent_.connection_.dispatcher().getWatermarkFactory().createBuffer(
-          [this]() -> void { this->pendingSendBufferLowWatermark(); },
-          [this]() -> void { this->pendingSendBufferHighWatermark(); },
-          []() -> void { /* TODO(adisuissa): Handle overflow watermark */ })),
-      cookie_count_(0), local_end_stream_sent_(false), remote_end_stream_(false),
-      remote_rst_(false), data_deferred_(false), received_noninformational_headers_(false),
+    : MultiplexedStreamImplBase(parent.connection_.dispatcher()), parent_(parent), cookie_count_(0),
+      local_end_stream_sent_(false), remote_end_stream_(false), remote_rst_(false),
+      data_deferred_(false), received_noninformational_headers_(false),
       pending_receive_buffer_high_watermark_called_(false),
       pending_send_buffer_high_watermark_called_(false), reset_due_to_messaging_error_(false),
       extend_stream_lifetime_flag_(false), histograms_recorded_(false) {
@@ -296,7 +288,9 @@ void ConnectionImpl::StreamImpl::destroy() {
 
   MultiplexedStreamImplBase::destroy();
   parent_.stats_.streams_active_.dec();
-  parent_.stats_.pending_send_bytes_.sub(pending_send_data_->length());
+  if (pending_send_data_.length() > 0) {
+    parent_.stats_.pending_send_bytes_.sub(pending_send_data_.length());
+  }
 }
 
 void ConnectionImpl::ServerStreamImpl::destroy() {
@@ -421,7 +415,7 @@ void ConnectionImpl::StreamImpl::encodeTrailersBase(const HeaderMap& trailers) {
 
   bytes_meter_->addDecompressedHeaderBytesSent(trailers.byteSize());
 
-  if (pending_send_data_->length() > 0) {
+  if (pending_send_data_.length() > 0) {
     // In this case we want trailers to come after we release all pending body data that is
     // waiting on window updates. We need to save the trailers so that we can emit them later.
     // However, for empty trailers, we don't need to to save the trailers.
@@ -576,7 +570,7 @@ void ConnectionImpl::StreamImpl::decodeData() {
     // entire buffer through.
     const bool decode_data_in_chunk =
         stream_manager_.decodeAsChunks() &&
-        pending_recv_data_->length() > stream_manager_.defer_processing_segment_size_;
+        pending_recv_data_.length() > stream_manager_.defer_processing_segment_size_;
 
     StreamDecoder* stream_decoder = decoder();
     if (decode_data_in_chunk) {
@@ -587,7 +581,7 @@ void ConnectionImpl::StreamImpl::decodeData() {
       // With the current implementation this should always be true,
       // though this can change with approximation.
       stream_manager_.body_buffered_ = true;
-      ASSERT(pending_recv_data_->length() > 0);
+      ASSERT(pending_recv_data_.length() > 0);
 
       if (stream_decoder) {
         stream_decoder->decodeData(chunk_buffer, sendEndStream());
@@ -606,7 +600,7 @@ void ConnectionImpl::StreamImpl::decodeData() {
   }
 
   if (!already_drained_data) {
-    pending_recv_data_->drain(pending_recv_data_->length());
+    pending_recv_data_->drain(pending_recv_data_.length());
   }
 }
 
@@ -840,10 +834,10 @@ void ConnectionImpl::StreamImpl::encodeDataHelper(Buffer::Instance& data, bool e
   }
 
   local_end_stream_ = end_stream;
-  const bool nothing_was_pending = pending_send_data_->length() == 0;
+  const bool nothing_was_pending = pending_send_data_.length() == 0;
   if (!sendDataImmediately(data, end_stream)) {
     parent_.stats_.pending_send_bytes_.add(data.length());
-    if (nothing_was_pending && pending_send_data_->length() > 0) {
+    if (nothing_was_pending && pending_send_data_.length() > 0) {
       // Watermark callbacks of the first frames have added data that comes after this.
       pending_send_data_->prepend(data);
     } else {
@@ -868,7 +862,7 @@ void ConnectionImpl::StreamImpl::encodeDataHelper(Buffer::Instance& data, bool e
 
 bool ConnectionImpl::StreamImpl::sendDataImmediately(Buffer::Instance& data, bool end_stream) {
   // If the stream has an account, pending_send_data_ charges the data to it.
-  if (!data_deferred_ || pending_send_data_->length() > 0 || buffer_memory_account_ != nullptr ||
+  if (!data_deferred_ || pending_send_data_.length() > 0 || buffer_memory_account_ != nullptr ||
       !parent_.canSendImmediately()) {
     return false;
   }
@@ -996,8 +990,12 @@ void ConnectionImpl::StreamImpl::onMetadataDecoded(MetadataMapPtr&& metadata_map
 
 void ConnectionImpl::StreamImpl::setAccount(Buffer::BufferMemoryAccountSharedPtr account) {
   buffer_memory_account_ = account;
-  pending_recv_data_->bindAccount(buffer_memory_account_);
-  pending_send_data_->bindAccount(buffer_memory_account_);
+  if (pending_recv_data_.created()) {
+    pending_recv_data_->bindAccount(buffer_memory_account_);
+  }
+  if (pending_send_data_.created()) {
+    pending_send_data_->bindAccount(buffer_memory_account_);
+  }
 }
 
 ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stats,
@@ -1027,6 +1025,8 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
           "envoy.reloadable_features.http2_trailers_after_exhausted_window")),
       reject_pseudo_header_after_regular_header_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.http2_reject_pseudo_header_after_regular_header")),
+      create_stream_buffers_on_demand_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_create_stream_buffers_on_demand")),
       protocol_constraints_(stats, http2_options,
                             Runtime::runtimeFeatureEnabled(
                                 "envoy.reloadable_features.http2_flood_protection_active_streams")),
@@ -2035,14 +2035,14 @@ ConnectionImpl::Http2Visitor::OnReadyToSendDataForStream(Http2StreamId stream_id
   if (stream == nullptr) {
     return {/*payload_length=*/-1, /*end_data=*/false, /*end_stream=*/false};
   }
-  if (stream->pending_send_data_->length() == 0 && !stream->local_end_stream_) {
+  if (stream->pending_send_data_.length() == 0 && !stream->local_end_stream_) {
     stream->data_deferred_ = true;
     return {/*payload_length=*/0, /*end_data=*/false, /*end_stream=*/false};
   }
-  const size_t length = std::min<size_t>(max_length, stream->pending_send_data_->length());
+  const size_t length = std::min<size_t>(max_length, stream->pending_send_data_.length());
   bool end_data = false;
   bool end_stream = false;
-  if (stream->local_end_stream_ && length == stream->pending_send_data_->length()) {
+  if (stream->local_end_stream_ && length == stream->pending_send_data_.length()) {
     end_data = true;
     if (stream->pending_trailers_to_encode_) {
       stream->submitTrailers(*stream->pending_trailers_to_encode_);

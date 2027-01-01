@@ -497,6 +497,8 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_fixed_heap_use_allocated);
 // Flip back to true once performance aligns with nghttp2 and
 // https://github.com/envoyproxy/envoy/issues/40070 is resolved.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_http2_use_oghttp2);
+// Flip to true after prod testing.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_http2_create_stream_buffers_on_demand);
 
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_least_request_lb_count_pending_requests);
 // Skip visiting the hosts of clusters without load to report in the LRS client, and mark the
