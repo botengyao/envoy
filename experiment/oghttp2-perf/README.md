@@ -4,6 +4,8 @@ Base: `upstream/main` 7ba34ecb87, QUICHE 0.0.0-261223-27c170c. Branch `oghttp2-p
 (`experiment/oghttp2-cpu/`, called "the earlier patch" below). QUICHE changes are in `bazel/quiche_oghttp2_cpu.patch`.
 Apple M5 Pro, macOS, `-c opt`, gperftools tcmalloc. **Nothing was measured or run on Linux, with GCC or with sanitizers.**
 
+[CHANGES.md](CHANGES.md) explains every commit, and `report.html` shows both rounds of the work on one page.
+
 ## Verdict
 
 **Patched oghttp2 is 2.4 times cheaper than nghttp2 in the codec and 1.3 times in the whole proxy, and its codec needs a third of the memory. A factor
