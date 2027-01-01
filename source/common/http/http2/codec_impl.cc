@@ -1,9 +1,11 @@
 #include "source/common/http/http2/codec_impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <ostream>
+#include <utility>
 #include <vector>
 
 #include "envoy/event/dispatcher.h"
@@ -26,7 +28,7 @@
 #include "source/common/runtime/runtime_features.h"
 
 #include "absl/cleanup/cleanup.h"
-#include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "quiche/common/quiche_endian.h"
 #include "quiche/http2/adapter/nghttp2_adapter.h"
 #include "quiche/http2/adapter/oghttp2_adapter.h"
@@ -37,80 +39,53 @@ namespace Http2 {
 
 namespace {
 
-// Optimization: Map of well-known header names to Envoy's static LowerCaseString objects.
-// This allows us to avoid copying header names for common HTTP/2 headers.
-// The string_views point to compile-time string literals which live forever.
-class StaticHeaderNameLookup {
-public:
-  StaticHeaderNameLookup() {
-    const auto& headers = Headers::get();
-    const auto& custom_headers = CustomHeaders::get();
+// DATA frames are only joined up to the size that a single frame may have by default.
+constexpr uint64_t MaxJoinedDataSize = 16384;
 
-    // HTTP/2 pseudo-headers (most common).
-    addMapping(":authority", headers.Host);
-    addMapping(":method", headers.Method);
-    addMapping(":path", headers.Path);
-    addMapping(":scheme", headers.Scheme);
-    addMapping(":status", headers.Status);
-    addMapping(":protocol", headers.Protocol);
+// Half of the size of a slice that has been read from a socket. Smaller DATA payloads are copied,
+// as they would keep a lot of other memory alive.
+constexpr size_t MinSharedPayloadSize = 8192;
 
-    // Common request headers.
-    addMapping("accept", custom_headers.Accept);
-    addMapping("accept-encoding", custom_headers.AcceptEncoding);
-    addMapping("authorization", custom_headers.Authorization);
-    addMapping("cache-control", custom_headers.CacheControl);
-    addMapping("content-encoding", custom_headers.ContentEncoding);
-    addMapping("content-length", headers.ContentLength);
-    addMapping("content-type", headers.ContentType);
-    addMapping("cookie", headers.Cookie);
-    addMapping("date", headers.Date);
-    addMapping("expect", headers.Expect);
-    addMapping("grpc-timeout", headers.GrpcTimeout);
-    addMapping("host", headers.HostLegacy);
-    addMapping("user-agent", headers.UserAgent);
+// Refers to the strings of a header map.
+using HeaderViews = absl::InlinedVector<http2::adapter::Http2Adapter::HeaderView, 32>;
 
-    // Common response headers.
-    addMapping("location", headers.Location);
-    addMapping("server", headers.Server);
-    addMapping("set-cookie", headers.SetCookie);
-    addMapping("grpc-status", headers.GrpcStatus);
-    addMapping("grpc-message", headers.GrpcMessage);
-
-    // Common request/response headers.
-    addMapping("connection", headers.Connection);
-    addMapping("keep-alive", headers.KeepAlive);
-    addMapping("proxy-connection", headers.ProxyConnection);
-    addMapping("te", headers.TE);
-    addMapping("transfer-encoding", headers.TransferEncoding);
-    addMapping("upgrade", headers.Upgrade);
-    addMapping("via", headers.Via);
-    addMapping("x-request-id", headers.RequestId);
-
-    // X-Forwarded headers.
-    addMapping("x-forwarded-for", headers.ForwardedFor);
-    addMapping("x-forwarded-host", headers.ForwardedHost);
-    addMapping("x-forwarded-proto", headers.ForwardedProto);
-    addMapping("x-forwarded-port", headers.ForwardedPort);
-  }
-
-  const LowerCaseString* lookup(absl::string_view name) const {
-    auto it = map_.find(name);
-    return it != map_.end() ? it->second : nullptr;
-  }
-
-private:
-  void addMapping(absl::string_view name, const LowerCaseString& header) {
-    map_.emplace(name, &header);
-  }
-
-  absl::flat_hash_map<absl::string_view, const LowerCaseString*> map_;
-};
-
-const StaticHeaderNameLookup& getStaticHeaderNameLookup() {
-  CONSTRUCT_ON_FIRST_USE(StaticHeaderNameLookup);
+HeaderViews headerViews(const HeaderMap& headers) {
+  HeaderViews views;
+  views.reserve(headers.size());
+  headers.iterate([&views](const HeaderEntry& header) -> HeaderMap::Iterate {
+    views.emplace_back(header.key().getStringView(), header.value().getStringView());
+    return HeaderMap::Iterate::Continue;
+  });
+  return views;
 }
 
 } // namespace
+
+// The payload of a DATA frame that refers to the slice of the read buffer in which it has arrived.
+// Released twice: by the codec once it has processed the slice, and by the buffer that holds the
+// payload, possibly on another thread, as some filters pass the body to a thread pool.
+class ConnectionImpl::SharedPayload : public Buffer::BufferFragment {
+public:
+  SharedPayload(Buffer::SliceDataPtr&& slice, const void* data, size_t size)
+      : slice_(std::move(slice)), data_(data), size_(size) {}
+
+  void release() {
+    if (released_once_.exchange(true, std::memory_order_acq_rel)) {
+      delete this;
+    }
+  }
+
+  // Buffer::BufferFragment
+  const void* data() const override { return data_; }
+  size_t size() const override { return size_; }
+  void done() override { release(); }
+
+private:
+  const Buffer::SliceDataPtr slice_;
+  const void* const data_;
+  const size_t size_;
+  std::atomic<bool> released_once_{false};
+};
 
 // for nghttp2 compatibility.
 const int ERR_CALLBACK_FAILURE = -902;
@@ -242,7 +217,12 @@ ReceivedSettingsImpl::ReceivedSettingsImpl(
 
 bool Utility::reconstituteCrumbledCookies(const HeaderString& key, const HeaderString& value,
                                           HeaderString& cookies) {
-  if (key != Headers::get().Cookie.get().c_str()) {
+  return reconstituteCrumbledCookies(key.getStringView(), value.getStringView(), cookies);
+}
+
+bool Utility::reconstituteCrumbledCookies(absl::string_view key, absl::string_view value,
+                                          HeaderString& cookies) {
+  if (key != Headers::get().Cookie.get()) {
     return false;
   }
 
@@ -250,8 +230,7 @@ bool Utility::reconstituteCrumbledCookies(const HeaderString& key, const HeaderS
     cookies.append("; ", 2);
   }
 
-  const absl::string_view value_view = value.getStringView();
-  cookies.append(value_view.data(), value_view.size());
+  cookies.append(value.data(), value.size());
   return true;
 }
 
@@ -293,17 +272,9 @@ template <typename T> static T* removeConst(const void* object) {
 }
 
 ConnectionImpl::StreamImpl::StreamImpl(ConnectionImpl& parent, uint32_t buffer_limit)
-    : MultiplexedStreamImplBase(parent.connection_.dispatcher()), parent_(parent),
-      pending_recv_data_(parent_.connection_.dispatcher().getWatermarkFactory().createBuffer(
-          [this]() -> void { this->pendingRecvBufferLowWatermark(); },
-          [this]() -> void { this->pendingRecvBufferHighWatermark(); },
-          []() -> void { /* TODO(adisuissa): Handle overflow watermark */ })),
-      pending_send_data_(parent_.connection_.dispatcher().getWatermarkFactory().createBuffer(
-          [this]() -> void { this->pendingSendBufferLowWatermark(); },
-          [this]() -> void { this->pendingSendBufferHighWatermark(); },
-          []() -> void { /* TODO(adisuissa): Handle overflow watermark */ })),
-      cookie_count_(0), local_end_stream_sent_(false), remote_end_stream_(false),
-      remote_rst_(false), data_deferred_(false), received_noninformational_headers_(false),
+    : MultiplexedStreamImplBase(parent.connection_.dispatcher()), parent_(parent), cookie_count_(0),
+      local_end_stream_sent_(false), remote_end_stream_(false), remote_rst_(false),
+      data_deferred_(false), received_noninformational_headers_(false),
       pending_receive_buffer_high_watermark_called_(false),
       pending_send_buffer_high_watermark_called_(false), reset_due_to_messaging_error_(false),
       extend_stream_lifetime_flag_(false), histograms_recorded_(false) {
@@ -320,7 +291,9 @@ void ConnectionImpl::StreamImpl::destroy() {
 
   MultiplexedStreamImplBase::destroy();
   parent_.stats_.streams_active_.dec();
-  parent_.stats_.pending_send_bytes_.sub(pending_send_data_->length());
+  if (pending_send_data_.length() > 0) {
+    parent_.stats_.pending_send_bytes_.sub(pending_send_data_.length());
+  }
 }
 
 void ConnectionImpl::ServerStreamImpl::destroy() {
@@ -339,8 +312,10 @@ void ConnectionImpl::ServerStreamImpl::destroy() {
   StreamImpl::destroy();
 }
 
-http2::adapter::HeaderRep getRep(const HeaderString& str) {
-  if (str.isReference()) {
+// nghttp2 refers to views until the header block has been sent, so they are limited to static data.
+// oghttp2 copies the whole header list on submission.
+http2::adapter::HeaderRep getRep(const HeaderString& str, bool adapter_copies_views) {
+  if (adapter_copies_views || str.isReference()) {
     return str.getStringView();
   } else {
     return std::string(str.getStringView());
@@ -348,11 +323,13 @@ http2::adapter::HeaderRep getRep(const HeaderString& str) {
 }
 
 std::vector<http2::adapter::Header>
-ConnectionImpl::StreamImpl::buildHeaders(const HeaderMap& headers) {
+ConnectionImpl::StreamImpl::buildHeaders(const HeaderMap& headers) const {
   std::vector<http2::adapter::Header> out;
   out.reserve(headers.size());
-  headers.iterate([&out](const HeaderEntry& header) -> HeaderMap::Iterate {
-    out.push_back({getRep(header.key()), getRep(header.value())});
+  const bool adapter_copies_views = parent_.use_oghttp2_library_;
+  headers.iterate([&out, adapter_copies_views](const HeaderEntry& header) -> HeaderMap::Iterate {
+    out.emplace_back(getRep(header.key(), adapter_copies_views),
+                     getRep(header.value(), adapter_copies_views));
     return HeaderMap::Iterate::Continue;
   });
   return out;
@@ -441,7 +418,7 @@ void ConnectionImpl::StreamImpl::encodeTrailersBase(const HeaderMap& trailers) {
 
   bytes_meter_->addDecompressedHeaderBytesSent(trailers.byteSize());
 
-  if (pending_send_data_->length() > 0) {
+  if (pending_send_data_.length() > 0) {
     // In this case we want trailers to come after we release all pending body data that is
     // waiting on window updates. We need to save the trailers so that we can emit them later.
     // However, for empty trailers, we don't need to to save the trailers.
@@ -596,7 +573,7 @@ void ConnectionImpl::StreamImpl::decodeData() {
     // entire buffer through.
     const bool decode_data_in_chunk =
         stream_manager_.decodeAsChunks() &&
-        pending_recv_data_->length() > stream_manager_.defer_processing_segment_size_;
+        pending_recv_data_.length() > stream_manager_.defer_processing_segment_size_;
 
     StreamDecoder* stream_decoder = decoder();
     if (decode_data_in_chunk) {
@@ -607,7 +584,7 @@ void ConnectionImpl::StreamImpl::decodeData() {
       // With the current implementation this should always be true,
       // though this can change with approximation.
       stream_manager_.body_buffered_ = true;
-      ASSERT(pending_recv_data_->length() > 0);
+      ASSERT(pending_recv_data_.length() > 0);
 
       if (stream_decoder) {
         stream_decoder->decodeData(chunk_buffer, sendEndStream());
@@ -626,7 +603,26 @@ void ConnectionImpl::StreamImpl::decodeData() {
   }
 
   if (!already_drained_data) {
-    pending_recv_data_->drain(pending_recv_data_->length());
+    pending_recv_data_->drain(pending_recv_data_.length());
+  }
+}
+
+void ConnectionImpl::StreamImpl::decodeHeldBackFrames() {
+  const uint64_t size = std::exchange(held_back_size_, 0);
+  if (size == 0 || reset_reason_.has_value()) {
+    return;
+  }
+  // The rest is the start of an incomplete frame, which may still turn out to be invalid.
+  Buffer::OwnedImpl incomplete_frame;
+  if (size < pending_recv_data_.length()) {
+    Buffer::OwnedImpl frames;
+    frames.move(*pending_recv_data_, size);
+    incomplete_frame.move(*pending_recv_data_);
+    pending_recv_data_->move(frames);
+  }
+  decodeData();
+  if (incomplete_frame.length() > 0) {
+    pending_recv_data_->move(incomplete_frame);
   }
 }
 
@@ -739,11 +735,11 @@ void ConnectionImpl::StreamImpl::pendingSendBufferLowWatermark() {
   runLowWatermarkCallbacks();
 }
 
-void ConnectionImpl::StreamImpl::saveHeader(HeaderString&& name, HeaderString&& value) {
+void ConnectionImpl::StreamImpl::saveHeader(absl::string_view name, absl::string_view value) {
   if (Utility::reconstituteCrumbledCookies(name, value, cookies_)) {
     cookie_count_++;
   } else {
-    headers().addViaMove(std::move(name), std::move(value));
+    headers().addViaCopy(name, value);
   }
 }
 
@@ -759,13 +755,24 @@ void ConnectionImpl::StreamImpl::submitTrailers(const HeaderMap& trailers) {
     return;
   }
 
-  std::vector<http2::adapter::Header> final_headers = buildHeaders(trailers);
   trailers_submitted_ = true;
-  parent_.adapter_->SubmitTrailer(stream_id_, final_headers);
+  if (parent_.canSendImmediately() &&
+      parent_.adapter_->SendTrailer(stream_id_, headerViews(trailers))) {
+    return;
+  }
+  parent_.adapter_->SubmitTrailer(stream_id_, buildHeaders(trailers));
 }
 
 void ConnectionImpl::ClientStreamImpl::submitHeaders(const HeaderMap& headers, bool end_stream) {
   ASSERT(stream_id_ == -1);
+  if (parent_.canSendImmediately()) {
+    // Watermark callbacks may already use the stream during the call.
+    data_deferred_ = !end_stream;
+    if (parent_.adapter_->SendRequest(headerViews(headers), end_stream, base(), stream_id_)) {
+      return;
+    }
+    data_deferred_ = false;
+  }
   stream_id_ = parent_.adapter_->SubmitRequest(buildHeaders(headers), end_stream, base());
   ASSERT(stream_id_ > 0);
 }
@@ -787,6 +794,15 @@ void ConnectionImpl::ClientStreamImpl::advanceHeadersState() {
 
 void ConnectionImpl::ServerStreamImpl::submitHeaders(const HeaderMap& headers, bool end_stream) {
   ASSERT(stream_id_ != -1);
+  if (parent_.canSendImmediately()) {
+    // Watermark callbacks may already send data during the call.
+    const bool was_deferred = data_deferred_;
+    data_deferred_ = !end_stream;
+    if (parent_.adapter_->SendResponse(stream_id_, headerViews(headers), end_stream)) {
+      return;
+    }
+    data_deferred_ = was_deferred;
+  }
   parent_.adapter_->SubmitResponse(stream_id_, buildHeaders(headers), end_stream);
 }
 
@@ -840,13 +856,21 @@ void ConnectionImpl::StreamImpl::encodeDataHelper(Buffer::Instance& data, bool e
   }
 
   local_end_stream_ = end_stream;
-  parent_.stats_.pending_send_bytes_.add(data.length());
-  pending_send_data_->move(data);
-  if (data_deferred_) {
-    bool success = parent_.adapter_->ResumeStream(stream_id_);
-    ASSERT(success);
+  const bool nothing_was_pending = pending_send_data_.length() == 0;
+  if (!sendDataImmediately(data, end_stream)) {
+    parent_.stats_.pending_send_bytes_.add(data.length());
+    if (nothing_was_pending && pending_send_data_.length() > 0) {
+      // Watermark callbacks of the first frames have added data that comes after this.
+      pending_send_data_->prepend(data);
+    } else {
+      pending_send_data_->move(data);
+    }
+    if (data_deferred_) {
+      bool success = parent_.adapter_->ResumeStream(stream_id_);
+      ASSERT(success);
 
-    data_deferred_ = false;
+      data_deferred_ = false;
+    }
   }
 
   if (parent_.sendPendingFramesAndHandleError()) {
@@ -856,6 +880,26 @@ void ConnectionImpl::StreamImpl::encodeDataHelper(Buffer::Instance& data, bool e
   if (local_end_stream_) {
     onLocalEndStream();
   }
+}
+
+bool ConnectionImpl::StreamImpl::sendDataImmediately(Buffer::Instance& data, bool end_stream) {
+  // If the stream has an account, pending_send_data_ charges the data to it.
+  if (!data_deferred_ || pending_send_data_.length() > 0 || buffer_memory_account_ != nullptr ||
+      !parent_.canSendImmediately()) {
+    return false;
+  }
+  if (data.length() == 0 && !end_stream) {
+    return true;
+  }
+  immediate_send_data_ = &data;
+  do {
+    if (parent_.adapter_->SendData(stream_id_, data.length(), end_stream) < 0) {
+      immediate_send_data_ = nullptr;
+      return false;
+    }
+  } while (data.length() > 0);
+  immediate_send_data_ = nullptr;
+  return true;
 }
 
 void ConnectionImpl::ServerStreamImpl::resetStream(StreamResetReason reason) {
@@ -968,8 +1012,12 @@ void ConnectionImpl::StreamImpl::onMetadataDecoded(MetadataMapPtr&& metadata_map
 
 void ConnectionImpl::StreamImpl::setAccount(Buffer::BufferMemoryAccountSharedPtr account) {
   buffer_memory_account_ = account;
-  pending_recv_data_->bindAccount(buffer_memory_account_);
-  pending_send_data_->bindAccount(buffer_memory_account_);
+  if (pending_recv_data_.created()) {
+    pending_recv_data_->bindAccount(buffer_memory_account_);
+  }
+  if (pending_send_data_.created()) {
+    pending_send_data_->bindAccount(buffer_memory_account_);
+  }
 }
 
 ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stats,
@@ -999,6 +1047,10 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
           "envoy.reloadable_features.http2_trailers_after_exhausted_window")),
       reject_pseudo_header_after_regular_header_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.http2_reject_pseudo_header_after_regular_header")),
+      join_data_frames_(
+          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http2_join_data_frames")),
+      create_stream_buffers_on_demand_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http2_create_stream_buffers_on_demand")),
       protocol_constraints_(stats, http2_options,
                             Runtime::runtimeFeatureEnabled(
                                 "envoy.reloadable_features.http2_flood_protection_active_streams")),
@@ -1117,15 +1169,24 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
   // single return after exception removal (#10878)).
   Cleanup cleanup([this]() {
     dispatching_ = false;
+    dispatched_data_ = nullptr;
     current_slice_ = nullptr;
+    releaseSharedPayload();
     current_stream_id_.reset();
   });
+  const uint64_t dispatched_bytes = data.length();
+  dispatched_data_ = &data;
+  ++dispatch_count_;
   last_received_data_time_ = connection_.dispatcher().timeSource().monotonicTime();
-  for (const Buffer::RawSlice& slice : data.getRawSlices()) {
+  const Buffer::RawSliceVector slices = data.getRawSlices();
+  for (const Buffer::RawSlice& slice : slices) {
     current_slice_ = &slice;
     dispatching_ = true;
     ssize_t rc;
     rc = adapter_->ProcessBytes(absl::string_view(static_cast<char*>(slice.mem_), slice.len_));
+    if (&slice == &slices.back() || rc != static_cast<ssize_t>(slice.len_)) {
+      decodeHeldBackFrames();
+    }
     if (!codec_callback_status_.ok()) {
       return codec_callback_status_;
     }
@@ -1145,12 +1206,17 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
     }
 
     current_slice_ = nullptr;
+    if (shared_payload_ != nullptr) {
+      releaseSharedPayload();
+    } else {
+      // Keeps the next slice at the front, where onData() expects it.
+      data.drain(slice.len_);
+    }
     dispatching_ = false;
     current_stream_id_.reset();
   }
 
-  ENVOY_CONN_LOG(trace, "dispatched {} bytes", connection_, data.length());
-  data.drain(data.length());
+  ENVOY_CONN_LOG(trace, "dispatched {} bytes", connection_, dispatched_bytes);
 
   // Decoding incoming frames can generate outbound frames so flush pending.
   return sendPendingFrames();
@@ -1181,7 +1247,9 @@ int ConnectionImpl::onData(int32_t stream_id, const uint8_t* data, size_t len) {
   StreamImpl* stream = getStream(stream_id);
   // If this results in buffering too much data, the watermark buffer will call
   // pendingRecvBufferHighWatermark, resulting in ++read_disable_count_
-  stream->pending_recv_data_->add(data, len);
+  if (!sharePayload(*stream, data, len)) {
+    stream->pending_recv_data_->add(data, len);
+  }
   // Update the window to the peer unless some consumer of this stream's data has hit a flow control
   // limit and disabled reads on this stream
   if (stream->shouldAllowPeerAdditionalStreamWindow()) {
@@ -1190,6 +1258,66 @@ int ConnectionImpl::onData(int32_t stream_id, const uint8_t* data, size_t len) {
     stream->unconsumed_bytes_ += len;
   }
   return 0;
+}
+
+bool ConnectionImpl::sharePayload(StreamImpl& stream, const uint8_t* data, size_t length) {
+  // Data that has to wait is always copied, so that it does not keep a whole slice alive.
+  if (length < MinSharedPayloadSize || hold_back_frame_ || stream.buffersOverrun() ||
+      stream.stream_manager_.body_buffered_ || stream.buffer_memory_account_ != nullptr) {
+    return false;
+  }
+  // The payload must be at least half of its slice, so that there is at most one.
+  const auto* const slice = static_cast<const uint8_t*>(current_slice_->mem_);
+  if (length < current_slice_->len_ / 2 || data < slice ||
+      data + length > slice + current_slice_->len_ || shared_payload_ != nullptr) {
+    return false;
+  }
+  Buffer::SliceDataPtr slice_data = dispatched_data_->extractImmutableFrontSlice();
+  // Memory that belongs to someone else may have to be given back on this thread.
+  const bool owns_memory = slice_data->isMutable();
+  shared_payload_ = new SharedPayload(std::move(slice_data), data, length);
+  if (!owns_memory) {
+    shared_payload_->release();
+    return false;
+  }
+  Buffer::OwnedImpl payload;
+  payload.addBufferFragment(*shared_payload_);
+  stream.pending_recv_data_->move(payload);
+  return true;
+}
+
+bool ConnectionImpl::shouldHoldBackFrame(int32_t stream_id, size_t length, uint8_t flags) {
+  if (!join_data_frames_ || (flags & FLAG_END_STREAM) || length > MaxJoinedDataSize / 2) {
+    return false;
+  }
+  // The first frame is not delayed. There may be no other one, and then it does not pay off. Nor
+  // are frames delayed while older data waits for the stream to read again.
+  const StreamImpl* stream = getStreamUnchecked(stream_id);
+  return stream != nullptr && stream->last_decoding_dispatch_ == dispatch_count_ &&
+         stream->held_back_size_ == stream->pending_recv_data_.length() &&
+         stream->held_back_size_ + 2 * length <= MaxJoinedDataSize;
+}
+
+void ConnectionImpl::decodeHeldBackFrames() {
+  // Callbacks may close any of the streams, but they cannot hold back more frames.
+  for (const int32_t stream_id : held_back_streams_) {
+    if (connection_.state() != Network::Connection::State::Open) {
+      break;
+    }
+    if (StreamImpl* stream = getStreamUnchecked(stream_id); stream != nullptr) {
+      current_stream_id_ = stream_id;
+      stream->decodeHeldBackFrames();
+      setAndCheckCodecCallbackStatus(okStatus());
+    }
+  }
+  held_back_streams_.clear();
+}
+
+void ConnectionImpl::releaseSharedPayload() {
+  if (shared_payload_ != nullptr) {
+    shared_payload_->release();
+    shared_payload_ = nullptr;
+  }
 }
 
 void ConnectionImpl::goAway() {
@@ -1224,6 +1352,18 @@ Status ConnectionImpl::onBeforeFrameReceived(int32_t stream_id, size_t length, u
                  static_cast<uint64_t>(type), static_cast<uint64_t>(flags), stream_id);
   ASSERT(connection_.state() == Network::Connection::State::Open);
 
+  if (type == OGHTTP2_DATA_FRAME_TYPE) {
+    hold_back_frame_ = shouldHoldBackFrame(stream_id, length, flags);
+  } else if (!held_back_streams_.empty() && type != OGHTTP2_WINDOW_UPDATE_FRAME_TYPE) {
+    if (type == OGHTTP2_GOAWAY_FRAME_TYPE) {
+      decodeHeldBackFrames();
+    } else if (StreamImpl* stream = getStreamUnchecked(stream_id); stream != nullptr) {
+      stream->decodeHeldBackFrames();
+    }
+    if (connection_.state() != Network::Connection::State::Open) {
+      return okStatus();
+    }
+  }
   current_stream_id_ = stream_id;
   if (type == OGHTTP2_PING_FRAME_TYPE && (flags & FLAG_ACK)) {
     return okStatus();
@@ -1289,6 +1429,17 @@ Status ConnectionImpl::onBeginData(int32_t stream_id, size_t length, uint8_t fla
   }
 
   stream->remote_end_stream_ = flags & FLAG_END_STREAM;
+  // A busy peer often sends many small frames at once. Decoding them together saves most of the
+  // cost of the filter chain.
+  if (hold_back_frame_ && stream->pending_recv_data_.length() > 0) {
+    if (stream->held_back_size_ == 0) {
+      held_back_streams_.push_back(stream_id);
+    }
+    stream->held_back_size_ = stream->pending_recv_data_.length();
+    return okStatus();
+  }
+  stream->held_back_size_ = 0;
+  stream->last_decoding_dispatch_ = dispatch_count_;
   stream->decodeData();
   return okStatus();
 }
@@ -1530,7 +1681,7 @@ void ConnectionImpl::addOutboundFrameFragment(Buffer::OwnedImpl& output, const u
   // onBeforeFrameSend callback is not called for DATA frames.
   bool is_outbound_flood_monitored_control_frame = false;
   std::swap(is_outbound_flood_monitored_control_frame, is_outbound_flood_monitored_control_frame_);
-  auto releasor =
+  Buffer::DrainTracker& releasor =
       protocol_constraints_.incrementOutboundFrameCount(is_outbound_flood_monitored_control_frame);
   output.add(data, length);
   output.addDrainTracker(releasor);
@@ -1739,43 +1890,31 @@ void ConnectionImpl::recordHistogramsForStream(StreamImpl& stream) {
   }
 }
 
-int ConnectionImpl::saveHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) {
-  StreamImpl* stream = getStreamUnchecked(stream_id);
-  if (!stream) {
-    // We have seen 1 or 2 crashes where we get a headers callback but there is no associated
-    // stream data. I honestly am not sure how this can happen. However, from reading the nghttp2
-    // code it looks possible that inflate_header_block() can safely inflate headers for an already
-    // closed stream, but will still call the headers callback. Since that seems possible, we should
-    // ignore this case here.
-    // TODO(mattklein123): Figure out a test case that can hit this.
-    stats_.headers_cb_no_stream_.inc();
-    return 0;
-  }
-
-  stream->bytes_meter_->addDecompressedHeaderBytesReceived(name.size() + value.size());
+int ConnectionImpl::saveHeader(StreamImpl& stream, absl::string_view name,
+                               absl::string_view value) {
+  stream.bytes_meter_->addDecompressedHeaderBytesReceived(name.size() + value.size());
 
   // TODO(10646): Switch to use HeaderUtility::checkHeaderNameForUnderscores().
-  auto should_return = checkHeaderNameForUnderscores(name.getStringView());
+  auto should_return = checkHeaderNameForUnderscores(name);
   if (should_return) {
-    stream->setDetails(Http2ResponseCodeDetails::get().invalid_underscore);
-    name.clear();
-    value.clear();
+    stream.setDetails(Http2ResponseCodeDetails::get().invalid_underscore);
     return should_return.value();
   }
 
-  stream->saveHeader(std::move(name), std::move(value));
-  const uint64_t total_cookie_size = stream->cookies_.size();
+  stream.saveHeader(name, value);
+  const uint64_t total_cookie_size = stream.cookies_.size();
   if (max_cookie_size_bytes_ > 0 && total_cookie_size > max_cookie_size_bytes_) {
-    stream->setDetails(Http2ResponseCodeDetails::get().cookies_total_bytes_too_large);
+    stream.setDetails(Http2ResponseCodeDetails::get().cookies_total_bytes_too_large);
     stats_.cookies_total_bytes_too_large_.inc();
     return ERR_TEMPORAL_CALLBACK_FAILURE;
   }
-  return checkHeaderLimits(*stream);
+  return checkHeaderLimits(stream);
 }
 
 int ConnectionImpl::checkHeaderLimits(StreamImpl& stream) {
-  uint64_t headers_size = stream.headers().byteSize() + stream.discarded_host_header_size_;
-  uint64_t headers_count = stream.headers().size() + stream.discarded_host_header_count_;
+  const HeaderMap& headers = stream.headers();
+  uint64_t headers_size = headers.byteSize() + stream.discarded_host_header_size_;
+  uint64_t headers_count = headers.size() + stream.discarded_host_header_count_;
 
   if (http2_include_cookies_in_limits_) {
     headers_size += stream.cookies_.size();
@@ -1974,14 +2113,14 @@ ConnectionImpl::Http2Visitor::OnReadyToSendDataForStream(Http2StreamId stream_id
   if (stream == nullptr) {
     return {/*payload_length=*/-1, /*end_data=*/false, /*end_stream=*/false};
   }
-  if (stream->pending_send_data_->length() == 0 && !stream->local_end_stream_) {
+  if (stream->pending_send_data_.length() == 0 && !stream->local_end_stream_) {
     stream->data_deferred_ = true;
     return {/*payload_length=*/0, /*end_data=*/false, /*end_stream=*/false};
   }
-  const size_t length = std::min<size_t>(max_length, stream->pending_send_data_->length());
+  const size_t length = std::min<size_t>(max_length, stream->pending_send_data_.length());
   bool end_data = false;
   bool end_stream = false;
-  if (stream->local_end_stream_ && length == stream->pending_send_data_->length()) {
+  if (stream->local_end_stream_ && length == stream->pending_send_data_.length()) {
     end_data = true;
     if (stream->pending_trailers_to_encode_) {
       stream->submitTrailers(*stream->pending_trailers_to_encode_);
@@ -2016,8 +2155,12 @@ bool ConnectionImpl::Http2Visitor::SendDataFrame(Http2StreamId stream_id,
     stream->setDetails(Http2ResponseCodeDetails::get().outbound_frame_flood);
   }
 
-  connection_->stats_.pending_send_bytes_.sub(payload_length);
-  output.move(*stream->pending_send_data_, payload_length);
+  if (stream->immediate_send_data_ != nullptr) {
+    output.move(*stream->immediate_send_data_, payload_length);
+  } else {
+    connection_->stats_.pending_send_bytes_.sub(payload_length);
+    output.move(*stream->pending_send_data_, payload_length);
+  }
   connection_->connection_.write(output, false);
   return true;
 }
@@ -2073,26 +2216,7 @@ OnHeaderResult ConnectionImpl::Http2Visitor::OnHeaderForStream(Http2StreamId str
       return OnHeaderResult::HEADER_FIELD_INVALID;
     }
   }
-  // We use reference counting to avoid copying well-known header names.
-  // For common HTTP/2 headers (e.g., :method, :path, :status), we reference Envoy's
-  // static LowerCaseString objects instead of allocating and copying the name string.
-  // This significantly reduces memory allocations and copy operations for typical requests.
-  HeaderString name;
-  const LowerCaseString* static_name = getStaticHeaderNameLookup().lookup(name_view);
-  if (static_name != nullptr) {
-    // Header name matches a well-known header. Use setReference to avoid copying.
-    name.setReference(static_name->get());
-  } else {
-    // Unknown header name. Copy the data.
-    name.setCopy(name_view.data(), name_view.size());
-  }
-
-  // Always copy the value, as header values are highly variable and the data from
-  // the HTTP/2 adapter is only valid during this callback.
-  HeaderString value;
-  value.setCopy(value_view.data(), value_view.size());
-
-  const int result = connection_->onHeader(stream_id, std::move(name), std::move(value));
+  const int result = connection_->onHeader(*stream, name_view, value_view);
   switch (result) {
   case 0:
     return OnHeaderResult::HEADER_OK;
@@ -2539,9 +2663,10 @@ Status ClientConnectionImpl::onBeginHeaders(int32_t stream_id) {
   return codecClientError(absl::StrFormat("stream %d is already gone", stream_id));
 }
 
-int ClientConnectionImpl::onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) {
+int ClientConnectionImpl::onHeader(StreamImpl& stream, absl::string_view name,
+                                   absl::string_view value) {
   ASSERT(connection_.state() == Network::Connection::State::Open);
-  return saveHeader(stream_id, std::move(name), std::move(value));
+  return saveHeader(stream, name, value);
 }
 
 StreamResetReason ClientConnectionImpl::getMessagingErrorResetReason() const {
@@ -2659,36 +2784,36 @@ Status ServerConnectionImpl::onBeginHeaders(int32_t stream_id) {
   return active_streams_.front()->onBeginHeaders();
 }
 
-int ServerConnectionImpl::onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) {
-  if (http2_discard_host_header_) {
-    StreamImpl* stream = getStreamUnchecked(stream_id);
-    if (stream && name == static_cast<absl::string_view>(Http::Headers::get().HostLegacy)) {
-      // Check if there is already the :authority header
-      const auto result = stream->headers().get(Http::Headers::get().Host);
-      if (!result.empty()) {
-        if (Runtime::runtimeFeatureEnabled(
-                "envoy.reloadable_features.http2_track_size_of_dropped_host_header")) {
-          // Discard the host header value but track its size for enforcing received header map
-          // limits.
-          stream->discarded_host_header_size_ += name.size() + value.size();
-          stream->discarded_host_header_count_++;
-          stream->bytes_meter_->addDecompressedHeaderBytesReceived(name.size() + value.size());
-          return checkHeaderLimits(*stream);
-        } else {
-          return 0;
-        }
+int ServerConnectionImpl::onHeader(StreamImpl& stream, absl::string_view name,
+                                   absl::string_view value) {
+  if (http2_discard_host_header_ && name == Http::Headers::get().HostLegacy.get()) {
+    // Check if there is already the :authority header
+    const auto result = stream.headers().get(Http::Headers::get().Host);
+    if (!result.empty()) {
+      if (Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.http2_track_size_of_dropped_host_header")) {
+        // Discard the host header value but track its size for enforcing received header map
+        // limits.
+        stream.discarded_host_header_size_ += name.size() + value.size();
+        stream.discarded_host_header_count_++;
+        stream.bytes_meter_->addDecompressedHeaderBytesReceived(name.size() + value.size());
+        return checkHeaderLimits(stream);
+      } else {
+        return 0;
       }
-      // Otherwise use host value as :authority
     }
+    // Otherwise use host value as :authority
   }
-  return saveHeader(stream_id, std::move(name), std::move(value));
+  return saveHeader(stream, name, value);
 }
 
 Http::Status ServerConnectionImpl::dispatch(Buffer::Instance& data) {
   // Make sure downstream outbound queue was not flooded by the upstream frames.
   RETURN_IF_ERROR(protocol_constraints_.checkOutboundFrameLimits());
-  if (!Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.http2_fix_goaway_loadshed_point")) {
+  const bool has_load_shed_points = should_send_go_away_and_close_on_dispatch_ != nullptr ||
+                                    should_send_go_away_on_dispatch_ != nullptr;
+  if (has_load_shed_points && !Runtime::runtimeFeatureEnabled(
+                                  "envoy.reloadable_features.http2_fix_goaway_loadshed_point")) {
     if (should_send_go_away_and_close_on_dispatch_ != nullptr &&
         should_send_go_away_and_close_on_dispatch_->shouldShedLoad()) {
       ConnectionImpl::goAway();

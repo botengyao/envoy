@@ -1,5 +1,7 @@
 load(
     "//bazel:envoy_build_system.bzl",
+    "envoy_benchmark_test",
+    "envoy_cc_benchmark_binary",
     "envoy_cc_fuzz_test",
     "envoy_cc_test",
     "envoy_cc_test_library",
@@ -25,6 +27,7 @@ envoy_cc_test(
     shard_count = 5,
     deps = [
         ":codec_impl_test_util",
+        "//source/common/buffer:watermark_buffer_lib",
         "//source/common/event:dispatcher_lib",
         "//source/common/http:exception_lib",
         "//source/common/http:header_map_lib",
@@ -40,15 +43,43 @@ envoy_cc_test(
         "//test/common/memory:memory_test_utility_lib",
         "//test/common/stats:stat_test_utility_lib",
         "//test/mocks/http:http_mocks",
+        "//test/mocks/http:stream_reset_handler_mock",
         "//test/mocks/network:network_mocks",
         "//test/mocks/upstream:transport_socket_match_mocks",
         "//test/mocks/upstream:upstream_mocks",
         "//test/test_common:logging_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:test_runtime_lib",
+        "//test/test_common:thread_factory_for_test_lib",
         "//test/test_common:utility_lib",
         "@quiche//:http2_adapter",
     ],
+)
+
+envoy_cc_benchmark_binary(
+    name = "codec_speed_test",
+    srcs = ["codec_speed_test.cc"],
+    deps = [
+        "//source/common/api:api_lib",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/common:random_generator_lib",
+        "//source/common/event:libevent_lib",
+        "//source/common/http:header_map_lib",
+        "//source/common/http:utility_lib",
+        "//source/common/http/http2:codec_lib",
+        "//source/common/stats:isolated_store_lib",
+        "//test/mocks/network:connection_mocks",
+        "//test/mocks/server:overload_manager_mocks",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:utility_lib",
+        "@benchmark",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_benchmark_test(
+    name = "codec_speed_test_benchmark_test",
+    benchmark_binary = "codec_speed_test",
 )
 
 envoy_cc_test_library(

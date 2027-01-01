@@ -23,6 +23,10 @@ thread_local absl::InlinedVector<Slice::StoragePtr,
                                  OwnedImpl::OwnedImplReservationSlicesOwnerMultiple::free_list_max_>
     OwnedImpl::OwnedImplReservationSlicesOwnerMultiple::free_list_;
 
+void OverflowDetectingUInt64::overflow() { PANIC("64-bit unsigned integer overflowed"); }
+
+void OverflowDetectingUInt64::underflow() { PANIC("unsigned integer underflowed"); }
+
 uint64_t Slice::prepend(const void* data, uint64_t size) {
   const uint8_t* src = static_cast<const uint8_t*>(data);
   uint64_t copy_size;
@@ -45,12 +49,22 @@ uint64_t Slice::prepend(const void* data, uint64_t size) {
   return copy_size;
 }
 
+void Slice::notifyTrackersAndCreditAccount() {
+  // The trackers may change the buffer, and so move or destroy this slice.
+  const BufferMemoryAccountSharedPtr account = std::move(account_);
+  const uint64_t capacity = capacity_;
+  drain_trackers_.notifyAndClear();
+  if (account != nullptr) {
+    account->credit(capacity);
+  }
+}
+
 void OwnedImpl::addImpl(const void* data, uint64_t size) {
   const char* src = static_cast<const char*>(data);
   bool new_slice_needed = slices_.empty();
   while (size != 0) {
     if (new_slice_needed) {
-      slices_.emplace_back(Slice(size, account_));
+      slices_.emplace_back(size, account_);
     }
     uint64_t copy_size = slices_.back().append(src, size);
     src += copy_size;
@@ -58,6 +72,11 @@ void OwnedImpl::addImpl(const void* data, uint64_t size) {
     length_ += copy_size;
     new_slice_needed = true;
   }
+}
+
+void OwnedImpl::addDrainTracker(DrainTracker& drain_tracker) {
+  ASSERT(!slices_.empty());
+  slices_.back().addDrainTracker(drain_tracker);
 }
 
 void OwnedImpl::addDrainTracker(std::function<void()> drain_tracker) {
@@ -93,7 +112,7 @@ void OwnedImpl::prepend(absl::string_view data) {
   bool new_slice_needed = slices_.empty();
   while (size != 0) {
     if (new_slice_needed) {
-      slices_.emplace_front(Slice(size, account_));
+      slices_.emplace_front(size, account_);
     }
     uint64_t copy_size = slices_.front().prepend(data.data(), size);
     size -= copy_size;
@@ -499,7 +518,7 @@ void OwnedImpl::commit(uint64_t length, absl::Span<RawSlice> slices,
 
     if (auto& owned_storage = owned_storages[i]; owned_storage.mem_ != nullptr) {
       ASSERT(slices[i].len_ <= owned_storage.len_);
-      slices_.emplace_back(Slice(std::move(owned_storage), slices[i].len_, account_));
+      slices_.emplace_back(std::move(owned_storage), slices[i].len_, account_);
     } else {
       bool success = slices_.back().commit<false>(slices[i]);
       ASSERT(success);
@@ -654,7 +673,7 @@ std::string OwnedImpl::toString() const {
 void OwnedImpl::postProcess() {}
 
 void OwnedImpl::appendSliceForTest(const void* data, uint64_t size) {
-  slices_.emplace_back(Slice(size, account_));
+  slices_.emplace_back(size, account_);
   slices_.back().append(data, size);
   length_ += size;
 }

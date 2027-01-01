@@ -90,6 +90,11 @@ public:
    * @return an immutable view of the slice data. May be called on any slice.
    */
   virtual absl::Span<const uint8_t> getImmutableData() const PURE;
+
+  /**
+   * @return whether the slice owns its memory, so that getMutableData() may be called.
+   */
+  virtual bool isMutable() const PURE;
 };
 
 using SliceDataPtr = std::unique_ptr<SliceData>;

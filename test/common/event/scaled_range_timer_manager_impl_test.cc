@@ -7,6 +7,7 @@
 #include "source/common/event/scaled_range_timer_manager_impl.h"
 
 #include "test/mocks/common.h"
+#include "test/mocks/event/mocks.h"
 #include "test/mocks/event/wrapped_dispatcher.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/utility.h"
@@ -17,9 +18,12 @@ namespace Envoy {
 namespace Event {
 namespace {
 
+using testing::_;
 using testing::ElementsAre;
 using testing::InSequence;
 using testing::MockFunction;
+using testing::NiceMock;
+using testing::Return;
 
 class ScopeTrackingDispatcher : public WrappedDispatcher {
 public:
@@ -352,6 +356,89 @@ TEST_P(ScaledRangeTimerManagerTestWithScope, ScheduleWithScalingFactorZero) {
 
 INSTANTIATE_TEST_SUITE_P(WithAndWithoutScope, ScaledRangeTimerManagerTestWithScope,
                          testing::Bool());
+
+// Streams restart their idle timer for every frame.
+class RestartedRangeTimerTest : public testing::Test {
+public:
+  RestartedRangeTimerTest() : min_timer_(new MockTimer(&dispatcher_)), manager_(dispatcher_) {
+    timer_ =
+        manager_.createTimer(AbsoluteMinimum(std::chrono::seconds(5)), callback_.AsStdFunction());
+  }
+
+  void nextIteration() {
+    now_ += std::chrono::microseconds(1);
+    ON_CALL(dispatcher_, approximateMonotonicTime()).WillByDefault(Return(now_));
+  }
+
+  void expectRestart() {
+    InSequence seq;
+    EXPECT_CALL(*min_timer_, disableTimer());
+    EXPECT_CALL(*min_timer_, enableTimer(std::chrono::milliseconds(5000), _));
+  }
+
+  MonotonicTime now_;
+  NiceMock<MockDispatcher> dispatcher_;
+  MockTimer* const min_timer_;
+  ScaledRangeTimerManagerImpl manager_;
+  MockFunction<TimerCb> callback_;
+  TimerPtr timer_;
+};
+
+TEST_F(RestartedRangeTimerTest, OnlyOncePerIteration) {
+  nextIteration();
+  EXPECT_CALL(*min_timer_, enableTimer(std::chrono::milliseconds(5000), _));
+  timer_->enableTimer(std::chrono::seconds(10));
+  timer_->enableTimer(std::chrono::seconds(10));
+  timer_->enableTimer(std::chrono::seconds(10));
+  testing::Mock::VerifyAndClearExpectations(min_timer_);
+
+  nextIteration();
+  expectRestart();
+  timer_->enableTimer(std::chrono::seconds(10));
+  timer_->enableTimer(std::chrono::seconds(10));
+  testing::Mock::VerifyAndClearExpectations(min_timer_);
+  EXPECT_CALL(*min_timer_, disableTimer());
+}
+
+TEST_F(RestartedRangeTimerTest, OtherDurationInSameIteration) {
+  nextIteration();
+  EXPECT_CALL(*min_timer_, enableTimer(std::chrono::milliseconds(5000), _));
+  timer_->enableTimer(std::chrono::seconds(10));
+  testing::Mock::VerifyAndClearExpectations(min_timer_);
+
+  expectRestart();
+  timer_->enableTimer(std::chrono::seconds(20));
+  testing::Mock::VerifyAndClearExpectations(min_timer_);
+  EXPECT_CALL(*min_timer_, disableTimer());
+}
+
+TEST_F(RestartedRangeTimerTest, DisabledInSameIteration) {
+  nextIteration();
+  EXPECT_CALL(*min_timer_, enableTimer(std::chrono::milliseconds(5000), _)).Times(2);
+  EXPECT_CALL(*min_timer_, disableTimer()).Times(2);
+  timer_->enableTimer(std::chrono::seconds(10));
+  timer_->disableTimer();
+  EXPECT_FALSE(timer_->enabled());
+  timer_->enableTimer(std::chrono::seconds(10));
+  EXPECT_TRUE(timer_->enabled());
+}
+
+TEST_P(ScaledRangeTimerManagerTestWithScope, RestartReplacesScope) {
+  ScaledRangeTimerManagerImpl manager(dispatcher_);
+
+  MockFunction<TimerCb> callback;
+  auto timer =
+      manager.createTimer(AbsoluteMinimum(std::chrono::seconds(5)), callback.AsStdFunction());
+  EXPECT_CALL(callback, Call()).WillOnce([&] { EXPECT_EQ(dispatcher_.scope_, getScope()); });
+
+  MockScopeTrackedObject other_scope;
+  timer->enableTimer(std::chrono::seconds(10), &other_scope);
+  timer->enableTimer(std::chrono::seconds(10), getScope());
+
+  simTime().advanceTimeAndRun(std::chrono::seconds(5), dispatcher_, Dispatcher::RunType::Block);
+  simTime().advanceTimeAndRun(std::chrono::seconds(5), dispatcher_, Dispatcher::RunType::Block);
+  EXPECT_FALSE(timer->enabled());
+}
 
 TEST_F(ScaledRangeTimerManagerTest, SingleTimerTriggeredNoScaling) {
   ScaledRangeTimerManagerImpl manager(dispatcher_);

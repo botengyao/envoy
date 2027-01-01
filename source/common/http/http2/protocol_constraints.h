@@ -1,11 +1,11 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 
 #include "envoy/config/core/v3/protocol.pb.h"
 #include "envoy/network/connection.h"
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/common/http/http2/codec_stats.h"
 #include "source/common/http/status.h"
 
@@ -42,8 +42,6 @@ enum FrameType {
 
 class ProtocolConstraints : public ScopeTrackedObject {
 public:
-  using ReleasorProc = std::function<void()>;
-
   explicit ProtocolConstraints(CodecStats& stats,
                                const envoy::config::core::v3::Http2ProtocolOptions& http2_options,
                                bool use_active_streams_for_limits);
@@ -57,12 +55,11 @@ public:
   // If the `is_outbound_flood_monitored_control_frame` is false only the counter for all frame
   // types is incremented. If the `is_outbound_flood_monitored_control_frame` is true, both the
   // control frame and all frame types counters are incremented.
-  // Returns callable for decrementing frame counters when frames was successfully written to
+  // Returns a tracker that decrements the frame counters once the frame was successfully written to
   // the underlying transport socket object.
   // To check if outbound frame constraints were violated call the `status()` method.
-  // TODO(yanavlasov): return StatusOr<ReleasorProc> when flood checks are implemented for both
-  // directions.
-  ReleasorProc incrementOutboundFrameCount(bool is_outbound_flood_monitored_control_frame);
+  // TODO(yanavlasov): return StatusOr when flood checks are implemented for both directions.
+  Buffer::DrainTracker& incrementOutboundFrameCount(bool is_outbound_flood_monitored_control_frame);
 
   // Track received frames of various types.
   // Return an error status if inbound frame constraints were violated.
@@ -98,8 +95,23 @@ public:
   void dumpState(std::ostream& os, int indent_level) const override;
 
 private:
-  void releaseOutboundFrame();
-  void releaseOutboundControlFrame();
+  // Releases frames once the buffer that holds them has been drained.
+  class FrameReleasor : public Buffer::DrainTracker {
+  public:
+    FrameReleasor(ProtocolConstraints& parent, bool control_frames)
+        : parent_(parent), control_frames_(control_frames) {}
+
+    // Buffer::DrainTracker
+    void onDrained(uint32_t count) override {
+      parent_.releaseOutboundFrames(count, control_frames_);
+    }
+
+  private:
+    ProtocolConstraints& parent_;
+    const bool control_frames_;
+  };
+
+  void releaseOutboundFrames(uint32_t count, bool control_frames);
   Status checkInboundFrameLimits();
 
   Status status_;
@@ -111,7 +123,7 @@ private:
   // Maximum number of outbound frames. Initialized from corresponding http2_protocol_options.
   // Default value is 10000.
   const uint32_t max_outbound_frames_;
-  ReleasorProc frame_buffer_releasor_;
+  FrameReleasor frame_buffer_releasor_;
 
   // This counter keeps track of the number of outbound frames of types PING, SETTINGS and
   // RST_STREAM (these that were buffered in the underlying connection but not yet written into the
@@ -121,7 +133,7 @@ private:
   // Maximum number of outbound frames of types PING, SETTINGS and RST_STREAM. Initialized from
   // corresponding http2_protocol_options. Default value is 1000.
   const uint32_t max_outbound_control_frames_;
-  ReleasorProc control_frame_buffer_releasor_;
+  FrameReleasor control_frame_buffer_releasor_;
 
   // This counter keeps track of the number of consecutive inbound frames of types HEADERS,
   // CONTINUATION and DATA with an empty payload and no end stream flag. If this counter exceeds

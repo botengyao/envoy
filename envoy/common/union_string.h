@@ -38,7 +38,7 @@ public:
   /**
    * Number of bytes of string data held by UnionStringStorage without a heap allocation.
    */
-  constexpr static uint32_t kInlineStringCapacity{128};
+  constexpr static uint32_t kInlineStringCapacity{56};
   UnionStringStorage() = default;
 
   explicit UnionStringStorage(absl::string_view ref_value)

@@ -150,6 +150,10 @@ bool HeaderUtility::headerNameIsValid(absl::string_view header_key) {
       return false;
     }
   }
+  // Names that are valid in HTTP/2 are also valid in HTTP/1 and much faster to check.
+  if (http2::adapter::HeaderValidator::IsValidHeaderName(header_key)) {
+    return true;
+  }
   // For all other header use HTTP/1 semantics. The only difference from HTTP/2 is that
   // uppercase characters are allowed. This allows HTTP filters to add header with mixed
   // case names. The HTTP/1 codec will send as is, as uppercase characters are allowed.

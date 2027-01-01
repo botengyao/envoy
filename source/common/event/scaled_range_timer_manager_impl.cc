@@ -53,6 +53,15 @@ public:
 
   void enableTimer(const std::chrono::milliseconds max_ms,
                    const ScopeTrackedObject* scope) override {
+    // Streams restart their idle timer for every frame. The event loop measures the time once per
+    // iteration, so that another restart in the same iteration does not change the deadline.
+    const MonotonicTime now = manager_.dispatcher_.approximateMonotonicTime();
+    if (absl::holds_alternative<WaitingForMin>(state_) && max_ms == max_ms_ && now == enabled_at_) {
+      scope_ = scope;
+      return;
+    }
+    max_ms_ = max_ms;
+    enabled_at_ = now;
     disableTimer();
     scope_ = scope;
     const std::chrono::milliseconds min_ms = std::min(minimum_.computeMinimum(max_ms), max_ms);
@@ -135,6 +144,9 @@ private:
 
   absl::variant<Inactive, WaitingForMin, ScalingMax> state_;
   const ScopeTrackedObject* scope_;
+  // The arguments and the time of the last call of enableTimer() that had an effect.
+  std::chrono::milliseconds max_ms_{0};
+  MonotonicTime enabled_at_;
 };
 
 ScaledRangeTimerManagerImpl::ScaledRangeTimerManagerImpl(

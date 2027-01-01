@@ -1,0 +1,349 @@
+{
+ "about": "How many times less CPU cycles and memory the HTTP/2 codec needs than nghttp2 of the original build, after each step. cpu: [median, low, high], 18 patterns, 95% interval. memory: live heap of 8 states, exact. From the run logs of both rounds.",
+ "groups": [
+  {
+   "title": "First round, 30 and 31 December",
+   "steps": [
+    {
+     "step": "Original oghttp2",
+     "changes": [],
+     "cpu": [
+      0.891,
+      0.878,
+      0.903
+     ],
+     "memory": 1.86,
+     "versions": [
+      "original"
+     ]
+    },
+    {
+     "step": "Flat header lists, cheaper header table, fewer copies",
+     "changes": [
+      1,
+      2,
+      3,
+      4
+     ],
+     "cpu": [
+      1.163,
+      1.149,
+      1.173
+     ],
+     "memory": 1.803,
+     "versions": [
+      "4da8e66"
+     ]
+    },
+    {
+     "step": "Buffer slices are created when they are needed",
+     "changes": [
+      6
+     ],
+     "cpu": [
+      1.286,
+      1.265,
+      1.314
+     ],
+     "memory": 1.877,
+     "versions": [
+      "33cf61a48f"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Second round, 1 January: search",
+   "steps": [
+    {
+     "step": "All frames of a send pass in one write",
+     "changes": [],
+     "cpu": [
+      1.298,
+      1.283,
+      1.311
+     ],
+     "memory": null,
+     "versions": [
+      "batch"
+     ],
+     "note": "Dropped: no clear gain, and existing tests expect one write per frame"
+    },
+    {
+     "step": "Complete header entries are read in one step",
+     "changes": [
+      13
+     ],
+     "cpu": [
+      1.513,
+      1.48,
+      1.545
+     ],
+     "memory": 1.87,
+     "versions": [
+      "hpackdec"
+     ]
+    },
+    {
+     "step": "Large payloads are not copied",
+     "changes": [
+      14
+     ],
+     "cpu": [
+      1.63,
+      1.567,
+      1.71
+     ],
+     "memory": null,
+     "versions": [
+      "zerocopy"
+     ]
+    },
+    {
+     "step": "The state of a stream is in one place",
+     "changes": [
+      13
+     ],
+     "cpu": [
+      1.651,
+      1.609,
+      1.712
+     ],
+     "memory": 1.906,
+     "versions": [
+      "session1"
+     ]
+    },
+    {
+     "step": "Headers and data are sent without queueing",
+     "changes": [
+      13,
+      14
+     ],
+     "cpu": [
+      1.819,
+      1.774,
+      1.861
+     ],
+     "memory": null,
+     "versions": [
+      "direct"
+     ]
+    },
+    {
+     "step": "Slices are created in place, frames are counted per slice",
+     "changes": [
+      7,
+      14
+     ],
+     "cpu": [
+      2.025,
+      1.97,
+      2.059
+     ],
+     "memory": 1.954,
+     "versions": [
+      "buffers"
+     ]
+    },
+    {
+     "step": "Stream buffers on demand",
+     "changes": [
+      15
+     ],
+     "cpu": [
+      2.096,
+      2.046,
+      2.132
+     ],
+     "memory": 3.346,
+     "versions": [
+      "lazybuf"
+     ],
+     "note": "Later made a setting that is off"
+    },
+    {
+     "step": "Received headers are created in place",
+     "changes": [
+      9
+     ],
+     "cpu": [
+      2.133,
+      2.085,
+      2.236
+     ],
+     "memory": 3.335,
+     "versions": [
+      "headermap"
+     ]
+    },
+    {
+     "step": "Header names are checked eight characters at a time",
+     "changes": [
+      13
+     ],
+     "cpu": [
+      2.163,
+      2.151,
+      2.205
+     ],
+     "memory": null,
+     "versions": [
+      "names"
+     ]
+    },
+    {
+     "step": "Smaller entries in the header tables",
+     "changes": [
+      13
+     ],
+     "cpu": [
+      2.154,
+      2.09,
+      2.358
+     ],
+     "memory": 3.966,
+     "versions": [
+      "enctable"
+     ]
+    },
+    {
+     "step": "Huffman decoding in three places at once, next entry guessed",
+     "changes": [
+      13
+     ],
+     "cpu": [
+      2.36,
+      2.313,
+      2.526
+     ],
+     "memory": 3.993,
+     "versions": [
+      "huff"
+     ]
+    },
+    {
+     "step": "One block of memory per header table",
+     "changes": [
+      13
+     ],
+     "cpu": [
+      2.445,
+      2.398,
+      2.583
+     ],
+     "memory": 4.001,
+     "versions": [
+      "ring3"
+     ]
+    },
+    {
+     "step": "Small DATA frames are joined",
+     "changes": [
+      16
+     ],
+     "cpu": [
+      2.47,
+      2.424,
+      2.602
+     ],
+     "memory": null,
+     "versions": [
+      "join"
+     ],
+     "note": "Later made a setting that is off"
+    },
+    {
+     "step": "Header strings keep 56 instead of 128 bytes inline",
+     "changes": [
+      8
+     ],
+     "cpu": null,
+     "memory": 4.129,
+     "versions": [
+      "inline56"
+     ]
+    },
+    {
+     "step": "Room for 2 instead of 8 slices in a buffer",
+     "changes": [
+      7
+     ],
+     "cpu": [
+      2.427,
+      2.388,
+      2.492
+     ],
+     "memory": 3.028,
+     "versions": [
+      "inl2"
+     ],
+     "note": "From here on, both settings are off"
+    }
+   ]
+  },
+  {
+   "title": "Reviews and fixes",
+   "steps": [
+    {
+     "step": "Defects of the first review fixed",
+     "changes": [],
+     "cpu": [
+      2.374,
+      2.252,
+      2.464
+     ],
+     "memory": null,
+     "versions": [
+      "fixed"
+     ]
+    },
+    {
+     "step": "Shared receive buffer and pool of header entries removed",
+     "changes": [],
+     "cpu": [
+      2.463,
+      2.435,
+      2.539
+     ],
+     "memory": 3.04,
+     "versions": [
+      "nopool",
+      "ownbuf"
+     ]
+    },
+    {
+     "step": "Defects of the second review fixed, version frozen",
+     "changes": [],
+     "cpu": [
+      2.452,
+      2.375,
+      2.477
+     ],
+     "memory": 3.049,
+     "versions": [
+      "final"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Final measurement",
+   "steps": [
+    {
+     "step": "Final run against the exact original",
+     "changes": [],
+     "cpu": [
+      2.414,
+      2.391,
+      2.457
+     ],
+     "memory": 3.05,
+     "versions": [
+      "1ff4554b06"
+     ]
+    }
+   ]
+  }
+ ]
+}

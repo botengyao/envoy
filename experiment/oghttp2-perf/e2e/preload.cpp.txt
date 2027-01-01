@@ -1,0 +1,40 @@
+// Makes Envoy on macOS use tcmalloc of gperftools, which Envoy cannot link there. The result is closer
+// to production than the allocator of macOS, which is about three times slower. Also writes the size
+// of the live heap to the file $ALLOCATED_BYTES_FILE. Build it after codec_lab with
+//
+//   D=bazel-bin/external/gperftools+
+//   clang++ -x c++ -std=c++20 -O2 -dynamiclib -mmacosx-version-min=14.0 -o preload.dylib preload.cpp.txt \
+//     -x none -I bazel-envoy/external/gperftools+/src -Wl,-force_load,$D/libtcmalloc.lo \
+//     $D/libstacktrace.a $D/liblow_level_alloc.a $D/libcommon.a -lc++
+#include <pthread.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#include "gperftools/malloc_extension.h"
+
+static void* report(void* path) {
+  // Envoy does not start if this gets in the way of its static initialization.
+  sleep(1);
+  const std::string file = static_cast<const char*>(path);
+  const std::string next = file + ".next";
+  while (true) {
+    size_t bytes = 0;
+    MallocExtension::instance()->GetNumericProperty("generic.current_allocated_bytes", &bytes);
+    if (FILE* output = fopen(next.c_str(), "w"); output != nullptr) {
+      fprintf(output, "%zu\n", bytes);
+      fclose(output);
+      rename(next.c_str(), file.c_str());
+    }
+    usleep(50000);
+  }
+}
+
+__attribute__((constructor)) static void start() {
+  if (char* path = getenv("ALLOCATED_BYTES_FILE"); path != nullptr) {
+    pthread_t thread;
+    pthread_create(&thread, nullptr, report, path);
+  }
+}

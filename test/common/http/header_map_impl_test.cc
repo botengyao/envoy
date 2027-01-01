@@ -1,7 +1,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <random>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "source/common/http/header_list_view.h"
 #include "source/common/http/header_map_impl.h"
@@ -192,6 +195,48 @@ TEST(HeaderMapImplTest, MoveIntoInline) {
   EXPECT_EQ("hello,there", headers.getEnvoyRetryOnValue());
 }
 
+// Codecs add headers this way from a buffer that they do not own.
+TEST(HeaderMapImplTest, AddViaCopy) {
+  const std::vector<std::pair<std::string, std::string>> fields = {
+      {":method", "GET"},
+      {"x-custom", "1"},
+      {":path", "/"},
+      {"x-custom", "2"},
+      {"content-type", "text/plain"},
+      // Inline headers are joined if they repeat, with a delimiter that depends on the header.
+      {"via", "1.0 fred"},
+      {"via", "1.1 nowhere.com"},
+      {"cookie", "a=b"},
+      {"cookie", "c=d"},
+      {"x-empty", ""},
+      {"user-agent", std::string(5000, 'a')},
+      {std::string(300, 'k'), std::string(56, 'v')},
+      {std::string(56, 'k'), std::string(57, 'v')},
+  };
+  TestRequestHeaderMapImpl moved;
+  TestRequestHeaderMapImpl copied;
+  for (const auto& [name, value] : fields) {
+    HeaderString key;
+    key.setCopy(name);
+    HeaderString header_value;
+    header_value.setCopy(value);
+    moved.addViaMove(std::move(key), std::move(header_value));
+
+    // The strings do not have to outlive the call.
+    std::string name_copy = name;
+    std::string value_copy = value;
+    copied.addViaCopy(name_copy, value_copy);
+    std::fill(name_copy.begin(), name_copy.end(), 'x');
+    std::fill(value_copy.begin(), value_copy.end(), 'x');
+  }
+  EXPECT_EQ(moved, copied);
+  EXPECT_EQ(moved.size(), copied.size());
+  EXPECT_EQ(moved.byteSize(), copied.byteSize());
+  EXPECT_EQ("1.0 fred,1.1 nowhere.com", copied.getViaValue());
+  EXPECT_EQ(2, copied.get(LowerCaseString("cookie")).size());
+  EXPECT_EQ(2, copied.get(LowerCaseString("x-custom")).size());
+}
+
 TEST(HeaderMapImplTest, Remove) {
   TestRequestHeaderMapImpl headers;
 
@@ -331,6 +376,55 @@ TEST(HeaderMapImplTest, RemoveIfFirstDuplicateWithOwnedKey) {
   add_owned(duplicate_name, "added");
   EXPECT_EQ(2, headers.get(duplicate_key).size());
   EXPECT_EQ(1, headers.get(LowerCaseString(other_name)).size());
+}
+
+// Lookups give the same result while the map is small and after the lazy map has been built.
+TEST(HeaderMapImplTest, LookupsBetweenChanges) {
+  std::mt19937 random(1);
+  const std::vector<std::string> names = {
+      "x-a", "x-b", "x-c", "x-a-very-long-header-name-that-does-not-fit-into-an-inline-string",
+      "content-type-2"};
+  for (int i = 0; i < 300; ++i) {
+    TestRequestHeaderMapImpl headers;
+    std::vector<std::pair<std::string, std::string>> expected;
+    for (int step = 0; step < 40; ++step) {
+      const std::string& name = names[random() % names.size()];
+      const std::string value = absl::StrCat(random() % 4);
+      switch (random() % 8) {
+      case 0:
+        EXPECT_EQ(std::erase_if(expected, [&](const auto& field) { return field.first == name; }),
+                  headers.remove(LowerCaseString(name)));
+        break;
+      case 1:
+        EXPECT_EQ(std::erase_if(expected, [&](const auto& field) { return field.second == value; }),
+                  headers.removeIf([&](const HeaderEntry& entry) {
+                    return entry.value().getStringView() == value;
+                  }));
+        break;
+      case 2:
+      case 3:
+      case 4:
+        headers.addViaCopy(name, value);
+        expected.emplace_back(name, value);
+        break;
+      default: {
+        std::vector<std::string> expected_values;
+        for (const auto& [field_name, field_value] : expected) {
+          if (field_name == name) {
+            expected_values.push_back(field_value);
+          }
+        }
+        const auto result = headers.get(LowerCaseString(name));
+        std::vector<std::string> values;
+        for (size_t j = 0; j < result.size(); ++j) {
+          values.emplace_back(result[j]->value().getStringView());
+        }
+        EXPECT_EQ(expected_values, values);
+      }
+      }
+    }
+    EXPECT_EQ(expected.size(), headers.size());
+  }
 }
 
 TEST(HeaderMapImplTest, RemovePrefix) {
@@ -1108,6 +1202,41 @@ TEST(HeaderMapImplTest, ClearHeaderMap) {
   EXPECT_EQ(0UL, headers.size());
   EXPECT_EQ(headers.byteSize(), 0);
   EXPECT_TRUE(headers.empty());
+}
+
+// Entries must not move while the map allocates further chunks of nodes or reuses the nodes of
+// removed headers. Trailers have the smallest first chunk, so 40 of them span many chunks.
+TEST(HeaderMapImplTest, EntriesAreStableAcrossNodeChunks) {
+  TestResponseTrailerMapImpl trailers;
+  std::vector<LowerCaseString> keys;
+  for (int i = 0; i < 40; ++i) {
+    keys.emplace_back(fmt::format("key-{}", i));
+  }
+  std::vector<const HeaderEntry*> entries;
+  for (const auto& key : keys) {
+    trailers.addCopy(key, key.get());
+    entries.push_back(trailers.get(key)[0]);
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    EXPECT_EQ(entries[i], trailers.get(keys[i])[0]);
+    EXPECT_EQ(keys[i].get(), entries[i]->value().getStringView());
+  }
+
+  for (size_t i = 0; i < keys.size(); i += 2) {
+    EXPECT_EQ(1UL, trailers.remove(keys[i]));
+  }
+  for (size_t i = 0; i < keys.size(); i += 2) {
+    trailers.addCopy(keys[i], "added-again");
+  }
+  EXPECT_EQ(keys.size(), trailers.size());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i % 2 == 0) {
+      EXPECT_EQ("added-again", trailers.get(keys[i])[0]->value().getStringView());
+    } else {
+      EXPECT_EQ(entries[i], trailers.get(keys[i])[0]);
+      EXPECT_EQ(keys[i].get(), entries[i]->value().getStringView());
+    }
+  }
 }
 
 // Validates byte size is properly accounted for in different inline header setting scenarios.

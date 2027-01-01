@@ -1,0 +1,7 @@
+new_og
+  #40821 trailers at window size     FAIL: size 65535: got 65535 body bytes and 1 header blocks
+  #40085 window after reset          ok
+  #48807 malformed headers           FAIL: pseudo-header after a regular one: accepted
+                                     103640 complete, 25754 cancelled
+  streams stall under resets         ok
+VERIFICATION FAILED

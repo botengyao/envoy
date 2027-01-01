@@ -95,6 +95,8 @@ public:
    */
   static bool reconstituteCrumbledCookies(const HeaderString& key, const HeaderString& value,
                                           HeaderString& cookies);
+  static bool reconstituteCrumbledCookies(absl::string_view key, absl::string_view value,
+                                          HeaderString& cookies);
 };
 
 class ConnectionImpl;
@@ -329,11 +331,11 @@ protected:
 
     StreamImpl* base() { return this; }
     void resetStreamWorker(StreamResetReason reason);
-    static std::vector<http2::adapter::Header> buildHeaders(const HeaderMap& headers);
+    std::vector<http2::adapter::Header> buildHeaders(const HeaderMap& headers) const;
     virtual Status onBeginHeaders() PURE;
     virtual void advanceHeadersState() PURE;
     virtual HeadersState headersState() const PURE;
-    void saveHeader(HeaderString&& name, HeaderString&& value);
+    void saveHeader(absl::string_view name, absl::string_view value);
     void encodeHeadersBase(const HeaderMap& headers, bool end_stream);
     virtual void submitHeaders(const HeaderMap& headers, bool end_stream) PURE;
     void encodeTrailersBase(const HeaderMap& headers);
@@ -359,7 +361,7 @@ protected:
     void removeCallbacks(StreamCallbacks& callbacks) override { removeCallbacksHelper(callbacks); }
     void resetStream(StreamResetReason reason) override;
     void readDisable(bool disable) override;
-    uint32_t bufferLimit() const override { return pending_recv_data_->highWatermark(); }
+    uint32_t bufferLimit() const override { return buffer_limit_; }
     const Network::ConnectionInfoProvider& connectionInfoProvider() override {
       return parent_.connection_.connectionInfoProvider();
     }
@@ -385,8 +387,13 @@ protected:
     }
 
     void setWriteBufferWatermarks(uint32_t high_watermark) {
-      pending_recv_data_->setWatermarks(high_watermark);
-      pending_send_data_->setWatermarks(high_watermark);
+      buffer_limit_ = high_watermark;
+      if (pending_recv_data_.created()) {
+        pending_recv_data_->setWatermarks(high_watermark);
+      }
+      if (pending_send_data_.created()) {
+        pending_send_data_->setWatermarks(high_watermark);
+      }
     }
 
     // If the receive buffer encounters watermark callbacks, enable/disable reads on this stream.
@@ -398,6 +405,47 @@ protected:
     void pendingSendBufferHighWatermark();
     void pendingSendBufferLowWatermark();
 
+    // A watermark buffer that can be created when it is accessed for the first time. Most streams
+    // never hold back any data.
+    template <void (StreamImpl::*OnLowWatermark)(), void (StreamImpl::*OnHighWatermark)()>
+    class PendingData {
+    public:
+      explicit PendingData(StreamImpl& stream) : stream_(stream) {
+        if (!stream.parent_.create_stream_buffers_on_demand_) {
+          create();
+        }
+      }
+
+      bool created() const { return buffer_ != nullptr; }
+      uint64_t length() const { return created() ? buffer_->length() : 0; }
+      bool highWatermarkTriggered() const { return created() && buffer_->highWatermarkTriggered(); }
+
+      Buffer::Instance& operator*() {
+        if (!created()) {
+          create();
+          if (stream_.buffer_limit_ > 0) {
+            buffer_->setWatermarks(stream_.buffer_limit_);
+          }
+          if (stream_.buffer_memory_account_ != nullptr) {
+            buffer_->bindAccount(stream_.buffer_memory_account_);
+          }
+        }
+        return *buffer_;
+      }
+      Buffer::Instance* operator->() { return &**this; }
+
+    private:
+      void create() {
+        buffer_ = stream_.parent_.connection_.dispatcher().getWatermarkFactory().createBuffer(
+            [&stream = stream_]() -> void { (stream.*OnLowWatermark)(); },
+            [&stream = stream_]() -> void { (stream.*OnHighWatermark)(); },
+            []() -> void { /* TODO(adisuissa): Handle overflow watermark */ });
+      }
+
+      StreamImpl& stream_;
+      Buffer::InstancePtr buffer_;
+    };
+
     // Does any necessary WebSocket/Upgrade conversion, then passes the headers
     // to the decoder_.
     virtual void decodeHeaders() PURE;
@@ -405,6 +453,8 @@ protected:
     bool maybeDeferDecodeTrailers();
     // Consumes any decoded data, buffering if backed up.
     void decodeData();
+    // Decodes the frames that onBeginData() has held back.
+    void decodeHeldBackFrames();
 
     // Get MetadataDecoder for this stream.
     MetadataDecoder& getMetadataDecoder();
@@ -413,11 +463,14 @@ protected:
 
     bool buffersOverrun() const { return read_disable_count_ > 0; }
     bool shouldAllowPeerAdditionalStreamWindow() const {
-      return !buffersOverrun() && !pending_recv_data_->highWatermarkTriggered();
+      return !buffersOverrun() && !pending_recv_data_.highWatermarkTriggered();
     }
 
     void encodeDataHelper(Buffer::Instance& data, bool end_stream,
                           bool skip_encoding_empty_trailers);
+    // Writes the data without going through pending_send_data_ as long as nothing else has to be
+    // written first. Returns false if some of the data is left.
+    bool sendDataImmediately(Buffer::Instance& data, bool end_stream);
     // Called from either process_buffered_data_callback_.
     void processBufferedData();
 
@@ -447,10 +500,19 @@ protected:
     StreamInfo::BytesMeterSharedPtr bytes_meter_{std::make_shared<StreamInfo::BytesMeter>()};
 
     Buffer::BufferMemoryAccountSharedPtr buffer_memory_account_;
+    // High watermark of the two buffers below.
+    uint32_t buffer_limit_{0};
     // This buffer may accumulate data and be drained in scheduleProcessingOfBufferedData.
     // See source/docs/flow_control.md for more information.
-    Buffer::InstancePtr pending_recv_data_;
-    Buffer::InstancePtr pending_send_data_;
+    PendingData<&StreamImpl::pendingRecvBufferLowWatermark,
+                &StreamImpl::pendingRecvBufferHighWatermark>
+        pending_recv_data_{*this};
+    PendingData<&StreamImpl::pendingSendBufferLowWatermark,
+                &StreamImpl::pendingSendBufferHighWatermark>
+        pending_send_data_{*this};
+    // The source of outbound DATA frames during sendDataImmediately(), instead of
+    // pending_send_data_.
+    Buffer::Instance* immediate_send_data_{nullptr};
     HeaderMapPtr pending_trailers_to_encode_;
     std::unique_ptr<MetadataDecoder> metadata_decoder_;
     std::optional<StreamResetReason> deferred_reset_;
@@ -500,13 +562,17 @@ protected:
       bool hasBufferedBodyOrTrailers() const { return body_buffered_ || trailers_buffered_; }
     };
 
+    // How much of pending_recv_data_ belongs to frames that are held back.
+    uint32_t held_back_size_{0};
+    // The dispatch() that has decoded a frame of this stream most recently.
+    uint32_t last_decoding_dispatch_{0};
     BufferedStreamManager stream_manager_;
     Event::SchedulableCallbackPtr process_buffered_data_callback_;
 
   protected:
     // Http::MultiplexedStreamImplBase
     bool hasPendingData() override {
-      return pending_send_data_->length() > 0 || pending_trailers_to_encode_ != nullptr;
+      return pending_send_data_.length() > 0 || pending_trailers_to_encode_ != nullptr;
     }
     bool continueProcessingBufferedData() const {
       // We should stop processing buffered data if either
@@ -682,7 +748,7 @@ protected:
   // Same as getStream, but without the ASSERT.
   const StreamImpl* getStreamUnchecked(int32_t stream_id) const;
   StreamImpl* getStreamUnchecked(int32_t stream_id);
-  int saveHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value);
+  int saveHeader(StreamImpl& stream, absl::string_view name, absl::string_view value);
   void recordHistogramsForStream(StreamImpl& stream);
   int checkHeaderLimits(StreamImpl& stream);
 
@@ -779,6 +845,10 @@ protected:
   const bool trailers_after_exhausted_window_ = false;
   // Latched value of the `http2_reject_pseudo_header_after_regular_header` runtime feature.
   const bool reject_pseudo_header_after_regular_header_ = false;
+  // Latched value of the `http2_join_data_frames` runtime feature.
+  const bool join_data_frames_ = false;
+  // Latched value of the `http2_create_stream_buffers_on_demand` runtime feature.
+  const bool create_stream_buffers_on_demand_ = false;
   // latched on client connections for `http2_exclude_upstream_local_resets_from_control_flood`
   bool exclude_local_resets_from_control_flood_ = false;
 
@@ -818,9 +888,24 @@ protected:
 private:
   friend class Http2CodecImplTestFixture;
 
+  class SharedPayload;
+
+  // Returns true if frames can be written right away with the Send*() methods of the adapter.
+  bool canSendImmediately() const {
+    return use_oghttp2_library_ && !dispatching_ &&
+           connection_.state() != Network::Connection::State::Closed;
+  }
+
   virtual ConnectionCallbacks& callbacks() PURE;
   virtual Status onBeginHeaders(int32_t stream_id) PURE;
   int onData(int32_t stream_id, const uint8_t* data, size_t len);
+  // Adds a payload in the slice that is being dispatched to the received data of the stream without
+  // copying it. Returns false if the payload has to be copied.
+  bool sharePayload(StreamImpl& stream, const uint8_t* data, size_t length);
+  void releaseSharedPayload();
+  // Whether to decode the DATA frame that starts now together with the following ones.
+  bool shouldHoldBackFrame(int32_t stream_id, size_t length, uint8_t flags);
+  void decodeHeldBackFrames();
   Status onBeforeFrameReceived(int32_t stream_id, size_t length, uint8_t type, uint8_t flags);
   Status onPing(uint64_t opaque_data, bool is_ack);
   Status onBeginData(int32_t stream_id, size_t length, uint8_t flags, size_t padding);
@@ -831,7 +916,7 @@ private:
   int onFrameSend(int32_t stream_id, size_t length, uint8_t type, uint8_t flags,
                   uint32_t error_code);
   int onError(absl::string_view error);
-  virtual int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) PURE;
+  virtual int onHeader(StreamImpl& stream, absl::string_view name, absl::string_view value) PURE;
   int onInvalidFrame(int32_t stream_id, int error_code);
   // Pass through invoking with the actual stream.
   Status onStreamClose(int32_t stream_id, uint32_t error_code);
@@ -858,6 +943,13 @@ private:
 
   // Tracks the current slice we're processing in the dispatch loop.
   const Buffer::RawSlice* current_slice_ = nullptr;
+  // The buffer that is being dispatched. Its first slice is the current one.
+  Buffer::Instance* dispatched_data_{nullptr};
+  // Set if this owns the current slice, which is then no longer in dispatched_data_.
+  SharedPayload* shared_payload_{nullptr};
+  // Streams whose held back frames have to be decoded at the end of this dispatch.
+  std::vector<int32_t> held_back_streams_;
+  uint32_t dispatch_count_{0};
   // Streams that are pending deferred reset. Using an ordered map provides determinism in the rare
   // case where there are multiple streams waiting for deferred reset. The stream id is also used to
   // remove streams from the map when they are closed in order to avoid calls to resetStreamWorker
@@ -869,6 +961,8 @@ private:
   std::map<int32_t, StreamImpl*> ready_deferred_reset_streams_;
   bool dispatching_ : 1 = false;
   bool raised_goaway_ : 1 = false;
+  // The decision of shouldHoldBackFrame() for the current DATA frame.
+  bool hold_back_frame_ : 1 = false;
   Event::SchedulableCallbackPtr protocol_constraint_violation_callback_;
   Random::RandomGenerator& random_;
   MonotonicTime last_received_data_time_;
@@ -901,7 +995,7 @@ private:
   // ConnectionImpl
   ConnectionCallbacks& callbacks() override { return callbacks_; }
   Status onBeginHeaders(int32_t stream_id) override;
-  int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) override;
+  int onHeader(StreamImpl& stream, absl::string_view name, absl::string_view value) override;
   void dumpStreams(std::ostream& os, int indent_level) const override;
   StreamResetReason getMessagingErrorResetReason() const override;
   Http::ConnectionCallbacks& callbacks_;
@@ -927,7 +1021,7 @@ private:
   // ConnectionImpl
   ConnectionCallbacks& callbacks() override { return callbacks_; }
   Status onBeginHeaders(int32_t stream_id) override;
-  int onHeader(int32_t stream_id, HeaderString&& name, HeaderString&& value) override;
+  int onHeader(StreamImpl& stream, absl::string_view name, absl::string_view value) override;
   std::optional<int> checkHeaderNameForUnderscores(absl::string_view header_name) override;
   StreamResetReason getMessagingErrorResetReason() const override {
     return StreamResetReason::LocalReset;

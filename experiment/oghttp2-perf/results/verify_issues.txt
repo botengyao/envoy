@@ -1,0 +1,15 @@
+new
+  #40821 trailers at window size    0.0s ok
+  #40085 window after reset        30.0s ok
+  #48807 malformed headers          7.0s ok
+  streams stall under resets       10.0s ok
+new-ng
+  #40821 trailers at window size    0.0s ok
+  #40085 window after reset        30.0s ok
+  #48807 malformed headers          7.0s ok
+  streams stall under resets       10.0s ok
+both
+  #40821 trailers at window size    0.0s ok
+  #40085 window after reset        30.0s ok
+  #48807 malformed headers          7.0s ok
+  streams stall under resets       10.0s ok

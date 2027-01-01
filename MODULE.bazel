@@ -149,6 +149,13 @@ single_version_override(
     version = "3.5.10.bcr.1",
 )
 
+# Prototype only: these changes belong in QUICHE, or in the Envoy Bazel registry until they land.
+single_version_override(
+    module_name = "quiche",
+    patch_strip = 1,
+    patches = ["//bazel:quiche_oghttp2_cpu.patch"],
+)
+
 # testing/debugging
 # local_path_override(
 #     module_name = "envoy_toolshed",

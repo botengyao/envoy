@@ -385,5 +385,26 @@ TEST(UnionStringStorageTest, MoveAssignment) {
   }
 }
 
+// Strings that fill the inline storage or need one byte more.
+TEST(UnionStringTest, InlineCapacity) {
+  constexpr uint32_t Capacity = UnionStringStorage::kInlineStringCapacity;
+  for (uint32_t size = Capacity - 1; size <= Capacity + 1; ++size) {
+    const std::string text = std::string(size - 1, 'a') + "b";
+    UnionString copied;
+    copied.setCopy(text);
+    EXPECT_EQ(text, copied.getStringView());
+    EXPECT_EQ(size, copied.size());
+
+    UnionString appended;
+    for (const char c : text) {
+      appended.append(&c, 1);
+    }
+    EXPECT_EQ(text, appended.getStringView());
+
+    const UnionString moved(std::move(copied));
+    EXPECT_EQ(text, moved.getStringView());
+  }
+}
+
 } // namespace
 } // namespace Envoy

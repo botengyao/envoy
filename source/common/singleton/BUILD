@@ -11,6 +11,7 @@ envoy_package()
 envoy_cc_library(
     name = "const_singleton",
     hdrs = ["const_singleton.h"],
+    deps = ["@abseil-cpp//absl/base:core_headers"],
 )
 
 envoy_cc_library(

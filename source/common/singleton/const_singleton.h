@@ -1,5 +1,7 @@
 #pragma once
 
+#include "absl/base/attributes.h"
+
 namespace Envoy {
 
 /**
@@ -15,9 +17,13 @@ public:
    * @return const T& a reference to the singleton for class T.
    */
   static const T& get() {
-    static T* instance = new T();
-    return *instance;
+    static const T& instance = create();
+    return instance;
   }
+
+private:
+  // Not inlined, because get() is called on hot paths and would become too large to be inlined.
+  ABSL_ATTRIBUTE_NOINLINE static const T& create() { return *new T(); }
 };
 
 } // namespace Envoy

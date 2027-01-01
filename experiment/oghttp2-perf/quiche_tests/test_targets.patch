@@ -1,0 +1,69 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 6b48a9b..34b30c6 100755
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -5107,3 +5107,44 @@ quiche_cc_library(
+         "@abseil-cpp//absl/types:span",
+     ],
+ )
++
++# Local only: everything needed to run the HTTP/2 tests of QUICHE.
++exports_files(glob(["quiche/http2/**/*_test.cc"]))
++
++cc_library(
++    name = "local_http2_test_tools",
++    testonly = 1,
++    srcs = glob(
++        ["quiche/http2/test_tools/*.cc"],
++        exclude = [
++            "quiche/http2/test_tools/*_test.cc",
++            "quiche/http2/test_tools/http2_random.cc",
++            "quiche/http2/test_tools/mock_spdy_framer_visitor.cc",
++            "quiche/http2/test_tools/spdy_test_utils.cc",
++        ],
++    ) + [
++        "quiche/http2/core/array_output_buffer.cc",
++        "quiche/http2/hpack/decoder/hpack_string_decoder_listener.cc",
++        "quiche/http2/hpack/varint/hpack_varint_encoder.cc",
++    ],
++    hdrs = glob([
++        "quiche/http2/**/*.h",
++        "quiche/common/platform/api/*.h",
++        "local_shim/quiche_platform_impl/*.h",
++    ]),
++    copts = quiche_copts,
++    includes = ["local_shim"],
++    visibility = ["//visibility:public"],
++    deps = [
++        ":http2_adapter",
++        ":http2_core_http2_trace_logging_lib",
++        ":http2_core_protocol_lib",
++        ":http2_core_recording_headers_handler_lib",
++        ":http2_hpack_decoder_hpack_decoder_lib",
++        ":http2_hpack_hpack_lib",
++        ":http2_test_tools_mock_spdy_framer_visitor_lib",
++        ":http2_test_tools_random",
++        ":http2_test_tools_test_utils_lib",
++        ":quiche_common_platform_test",
++    ],
++)
+diff --git a/local_shim/quiche_platform_impl/quiche_fuzztest_impl.h b/local_shim/quiche_platform_impl/quiche_fuzztest_impl.h
+new file mode 100644
+index 0000000..d63d551
+--- /dev/null
++++ b/local_shim/quiche_platform_impl/quiche_fuzztest_impl.h
+@@ -0,0 +1,14 @@
++#pragma once
++// Fuzz tests are not registered by the local tests.
++#include <string>
++#include "gtest/gtest.h"
++namespace fuzztest {
++struct Registration {
++  template <typename... Args> Registration& WithDomains(Args&&...) { return *this; }
++  template <typename... Args> Registration& WithSeeds(Args&&...) { return *this; }
++};
++template <typename T> int Arbitrary() { return 0; }
++template <typename T> int InRange(T, T) { return 0; }
++}
++#define FUZZ_TEST(suite, function) \
++  [[maybe_unused]] static auto function##_registration = fuzztest::Registration()

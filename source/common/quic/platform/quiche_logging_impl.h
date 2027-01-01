@@ -6,9 +6,11 @@
 // consumed or referenced directly by other Envoy code. It serves purely as a
 // porting layer for QUICHE.
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <iosfwd>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -245,8 +247,14 @@ inline bool constexpr isLogLevelEnabledFATAL() { return true; }
 int getVerbosityLogThreshold();
 void setVerbosityLogThreshold(int new_verbosity);
 
+// Holds the maximum value until getVerbosityLogThreshold() has read the environment.
+inline std::atomic<int> verbosity_log_threshold{std::numeric_limits<int>::max()};
+
 inline bool isVerboseLogEnabled(int verbosity) {
-  return QUICHE_IS_LOG_LEVEL_ENABLED(INFO) && verbosity <= getVerbosityLogThreshold();
+  // Verbose logs are on the data path of every HTTP/2 and HTTP/3 stream, so rule them out with a
+  // single load before looking up the logger.
+  return verbosity <= verbosity_log_threshold.load(std::memory_order_relaxed) &&
+         verbosity <= getVerbosityLogThreshold() && QUICHE_IS_LOG_LEVEL_ENABLED(INFO);
 }
 
 bool isDFatalExitDisabled();

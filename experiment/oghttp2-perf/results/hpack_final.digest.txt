@@ -1,0 +1,2 @@
+encoder df1e87ff636e73cc, 36000 blocks, 22820509 bytes
+decoder 0b2ffb15a54ad601, 50862 damaged blocks rejected

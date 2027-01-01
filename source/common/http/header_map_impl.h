@@ -85,6 +85,7 @@ public:
   bool operator==(const HeaderMap& rhs) const;
   bool operator!=(const HeaderMap& rhs) const;
   void addViaMove(HeaderString&& key, HeaderString&& value);
+  void addViaCopy(absl::string_view key, absl::string_view value);
   void addReference(const LowerCaseString& key, absl::string_view value);
   void addReferenceKey(const LowerCaseString& key, uint64_t value);
   void addReferenceKey(const LowerCaseString& key, absl::string_view value);
@@ -117,6 +118,9 @@ protected:
     HeaderEntryImpl(const LowerCaseString& key);
     HeaderEntryImpl(const LowerCaseString& key, HeaderString&& value);
     HeaderEntryImpl(HeaderString&& key, HeaderString&& value);
+    // These copy the strings, except for the key if it is a LowerCaseString.
+    HeaderEntryImpl(const LowerCaseString& key, absl::string_view value);
+    HeaderEntryImpl(absl::string_view key, absl::string_view value);
 
     // HeaderEntry
     const HeaderString& key() const override { return key_; }
@@ -215,6 +219,7 @@ protected:
     template <class Key> bool isPseudoHeader(const Key& key) {
       return !key.getStringView().empty() && key.getStringView()[0] == ':';
     }
+    bool isPseudoHeader(absl::string_view key) { return !key.empty() && key[0] == ':'; }
 
     template <class Key, class... Value> HeaderNode insert(Key&& key, Value&&... value) {
       const bool is_pseudo_header = isPseudoHeader(key);
@@ -329,6 +334,7 @@ protected:
   };
 
   void insertByKey(HeaderString&& key, HeaderString&& value);
+  void appendToInline(const StaticLookupResponse& lookup, absl::string_view value);
   static uint64_t appendToHeader(HeaderString& header, absl::string_view data,
                                  absl::string_view delimiter = ",");
   HeaderEntryImpl& maybeCreateInline(HeaderEntryImpl** entry, const LowerCaseString& key);
@@ -382,6 +388,9 @@ public:
   bool operator!=(const HeaderMap& rhs) const override { return HeaderMapImpl::operator!=(rhs); }
   void addViaMove(HeaderString&& key, HeaderString&& value) override {
     HeaderMapImpl::addViaMove(std::move(key), std::move(value));
+  }
+  void addViaCopy(absl::string_view key, absl::string_view value) override {
+    HeaderMapImpl::addViaCopy(key, value);
   }
   void addReference(const LowerCaseString& key, absl::string_view value) override {
     HeaderMapImpl::addReference(key, value);
