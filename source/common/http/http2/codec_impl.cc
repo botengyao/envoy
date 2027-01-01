@@ -39,6 +39,9 @@ namespace Http2 {
 
 namespace {
 
+// DATA frames are only joined up to the size that a single frame may have by default.
+constexpr uint64_t MaxJoinedDataSize = 16384;
+
 // Half of the size of a slice that has been read from a socket. Smaller DATA payloads are copied,
 // as they would keep a lot of other memory alive.
 constexpr size_t MinSharedPayloadSize = 8192;
@@ -604,6 +607,25 @@ void ConnectionImpl::StreamImpl::decodeData() {
   }
 }
 
+void ConnectionImpl::StreamImpl::decodeHeldBackFrames() {
+  const uint64_t size = std::exchange(held_back_size_, 0);
+  if (size == 0 || reset_reason_.has_value()) {
+    return;
+  }
+  // The rest is the start of an incomplete frame, which may still turn out to be invalid.
+  Buffer::OwnedImpl incomplete_frame;
+  if (size < pending_recv_data_.length()) {
+    Buffer::OwnedImpl frames;
+    frames.move(*pending_recv_data_, size);
+    incomplete_frame.move(*pending_recv_data_);
+    pending_recv_data_->move(frames);
+  }
+  decodeData();
+  if (incomplete_frame.length() > 0) {
+    pending_recv_data_->move(incomplete_frame);
+  }
+}
+
 void ConnectionImpl::ClientStreamImpl::decodeHeaders() {
   auto& headers = absl::get<ResponseHeaderMapPtr>(headers_or_trailers_);
 #ifndef ENVOY_ENABLE_UHV
@@ -1025,6 +1047,8 @@ ConnectionImpl::ConnectionImpl(Network::Connection& connection, CodecStats& stat
           "envoy.reloadable_features.http2_trailers_after_exhausted_window")),
       reject_pseudo_header_after_regular_header_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.http2_reject_pseudo_header_after_regular_header")),
+      join_data_frames_(
+          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http2_join_data_frames")),
       create_stream_buffers_on_demand_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.http2_create_stream_buffers_on_demand")),
       protocol_constraints_(stats, http2_options,
@@ -1152,6 +1176,7 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
   });
   const uint64_t dispatched_bytes = data.length();
   dispatched_data_ = &data;
+  ++dispatch_count_;
   last_received_data_time_ = connection_.dispatcher().timeSource().monotonicTime();
   const Buffer::RawSliceVector slices = data.getRawSlices();
   for (const Buffer::RawSlice& slice : slices) {
@@ -1159,6 +1184,9 @@ Http::Status ConnectionImpl::dispatch(Buffer::Instance& data) {
     dispatching_ = true;
     ssize_t rc;
     rc = adapter_->ProcessBytes(absl::string_view(static_cast<char*>(slice.mem_), slice.len_));
+    if (&slice == &slices.back() || rc != static_cast<ssize_t>(slice.len_)) {
+      decodeHeldBackFrames();
+    }
     if (!codec_callback_status_.ok()) {
       return codec_callback_status_;
     }
@@ -1234,7 +1262,7 @@ int ConnectionImpl::onData(int32_t stream_id, const uint8_t* data, size_t len) {
 
 bool ConnectionImpl::sharePayload(StreamImpl& stream, const uint8_t* data, size_t length) {
   // Data that has to wait is always copied, so that it does not keep a whole slice alive.
-  if (length < MinSharedPayloadSize || stream.buffersOverrun() ||
+  if (length < MinSharedPayloadSize || hold_back_frame_ || stream.buffersOverrun() ||
       stream.stream_manager_.body_buffered_ || stream.buffer_memory_account_ != nullptr) {
     return false;
   }
@@ -1256,6 +1284,33 @@ bool ConnectionImpl::sharePayload(StreamImpl& stream, const uint8_t* data, size_
   payload.addBufferFragment(*shared_payload_);
   stream.pending_recv_data_->move(payload);
   return true;
+}
+
+bool ConnectionImpl::shouldHoldBackFrame(int32_t stream_id, size_t length, uint8_t flags) {
+  if (!join_data_frames_ || (flags & FLAG_END_STREAM) || length > MaxJoinedDataSize / 2) {
+    return false;
+  }
+  // The first frame is not delayed. There may be no other one, and then it does not pay off. Nor
+  // are frames delayed while older data waits for the stream to read again.
+  const StreamImpl* stream = getStreamUnchecked(stream_id);
+  return stream != nullptr && stream->last_decoding_dispatch_ == dispatch_count_ &&
+         stream->held_back_size_ == stream->pending_recv_data_.length() &&
+         stream->held_back_size_ + 2 * length <= MaxJoinedDataSize;
+}
+
+void ConnectionImpl::decodeHeldBackFrames() {
+  // Callbacks may close any of the streams, but they cannot hold back more frames.
+  for (const int32_t stream_id : held_back_streams_) {
+    if (connection_.state() != Network::Connection::State::Open) {
+      break;
+    }
+    if (StreamImpl* stream = getStreamUnchecked(stream_id); stream != nullptr) {
+      current_stream_id_ = stream_id;
+      stream->decodeHeldBackFrames();
+      setAndCheckCodecCallbackStatus(okStatus());
+    }
+  }
+  held_back_streams_.clear();
 }
 
 void ConnectionImpl::releaseSharedPayload() {
@@ -1297,6 +1352,18 @@ Status ConnectionImpl::onBeforeFrameReceived(int32_t stream_id, size_t length, u
                  static_cast<uint64_t>(type), static_cast<uint64_t>(flags), stream_id);
   ASSERT(connection_.state() == Network::Connection::State::Open);
 
+  if (type == OGHTTP2_DATA_FRAME_TYPE) {
+    hold_back_frame_ = shouldHoldBackFrame(stream_id, length, flags);
+  } else if (!held_back_streams_.empty() && type != OGHTTP2_WINDOW_UPDATE_FRAME_TYPE) {
+    if (type == OGHTTP2_GOAWAY_FRAME_TYPE) {
+      decodeHeldBackFrames();
+    } else if (StreamImpl* stream = getStreamUnchecked(stream_id); stream != nullptr) {
+      stream->decodeHeldBackFrames();
+    }
+    if (connection_.state() != Network::Connection::State::Open) {
+      return okStatus();
+    }
+  }
   current_stream_id_ = stream_id;
   if (type == OGHTTP2_PING_FRAME_TYPE && (flags & FLAG_ACK)) {
     return okStatus();
@@ -1362,6 +1429,17 @@ Status ConnectionImpl::onBeginData(int32_t stream_id, size_t length, uint8_t fla
   }
 
   stream->remote_end_stream_ = flags & FLAG_END_STREAM;
+  // A busy peer often sends many small frames at once. Decoding them together saves most of the
+  // cost of the filter chain.
+  if (hold_back_frame_ && stream->pending_recv_data_.length() > 0) {
+    if (stream->held_back_size_ == 0) {
+      held_back_streams_.push_back(stream_id);
+    }
+    stream->held_back_size_ = stream->pending_recv_data_.length();
+    return okStatus();
+  }
+  stream->held_back_size_ = 0;
+  stream->last_decoding_dispatch_ = dispatch_count_;
   stream->decodeData();
   return okStatus();
 }

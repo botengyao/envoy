@@ -453,6 +453,8 @@ protected:
     bool maybeDeferDecodeTrailers();
     // Consumes any decoded data, buffering if backed up.
     void decodeData();
+    // Decodes the frames that onBeginData() has held back.
+    void decodeHeldBackFrames();
 
     // Get MetadataDecoder for this stream.
     MetadataDecoder& getMetadataDecoder();
@@ -560,6 +562,10 @@ protected:
       bool hasBufferedBodyOrTrailers() const { return body_buffered_ || trailers_buffered_; }
     };
 
+    // How much of pending_recv_data_ belongs to frames that are held back.
+    uint32_t held_back_size_{0};
+    // The dispatch() that has decoded a frame of this stream most recently.
+    uint32_t last_decoding_dispatch_{0};
     BufferedStreamManager stream_manager_;
     Event::SchedulableCallbackPtr process_buffered_data_callback_;
 
@@ -839,6 +845,8 @@ protected:
   const bool trailers_after_exhausted_window_ = false;
   // Latched value of the `http2_reject_pseudo_header_after_regular_header` runtime feature.
   const bool reject_pseudo_header_after_regular_header_ = false;
+  // Latched value of the `http2_join_data_frames` runtime feature.
+  const bool join_data_frames_ = false;
   // Latched value of the `http2_create_stream_buffers_on_demand` runtime feature.
   const bool create_stream_buffers_on_demand_ = false;
   // latched on client connections for `http2_exclude_upstream_local_resets_from_control_flood`
@@ -895,6 +903,9 @@ private:
   // copying it. Returns false if the payload has to be copied.
   bool sharePayload(StreamImpl& stream, const uint8_t* data, size_t length);
   void releaseSharedPayload();
+  // Whether to decode the DATA frame that starts now together with the following ones.
+  bool shouldHoldBackFrame(int32_t stream_id, size_t length, uint8_t flags);
+  void decodeHeldBackFrames();
   Status onBeforeFrameReceived(int32_t stream_id, size_t length, uint8_t type, uint8_t flags);
   Status onPing(uint64_t opaque_data, bool is_ack);
   Status onBeginData(int32_t stream_id, size_t length, uint8_t flags, size_t padding);
@@ -936,6 +947,9 @@ private:
   Buffer::Instance* dispatched_data_{nullptr};
   // Set if this owns the current slice, which is then no longer in dispatched_data_.
   SharedPayload* shared_payload_{nullptr};
+  // Streams whose held back frames have to be decoded at the end of this dispatch.
+  std::vector<int32_t> held_back_streams_;
+  uint32_t dispatch_count_{0};
   // Streams that are pending deferred reset. Using an ordered map provides determinism in the rare
   // case where there are multiple streams waiting for deferred reset. The stream id is also used to
   // remove streams from the map when they are closed in order to avoid calls to resetStreamWorker
@@ -947,6 +961,8 @@ private:
   std::map<int32_t, StreamImpl*> ready_deferred_reset_streams_;
   bool dispatching_ : 1 = false;
   bool raised_goaway_ : 1 = false;
+  // The decision of shouldHoldBackFrame() for the current DATA frame.
+  bool hold_back_frame_ : 1 = false;
   Event::SchedulableCallbackPtr protocol_constraint_violation_callback_;
   Random::RandomGenerator& random_;
   MonotonicTime last_received_data_time_;
