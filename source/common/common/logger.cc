@@ -140,11 +140,13 @@ Context::~Context() {
   if (current_context != nullptr) {
     current_context.load()->activate();
   } else {
+    fine_grain_logging_enabled_.store(false, std::memory_order_relaxed);
     Registry::getSink()->clearLock();
   }
 }
 
 void Context::activate() {
+  fine_grain_logging_enabled_.store(enable_fine_grain_logging_, std::memory_order_relaxed);
   Registry::getSink()->setLock(lock_);
   Registry::getSink()->setShouldEscape(should_escape_);
   Registry::setLogLevel(static_cast<Levels>(log_level_));
@@ -160,13 +162,6 @@ void Context::activate() {
     getFineGrainLogContext().setDefaultFineGrainLogLevelFormat(fine_grain_default_level_,
                                                                fine_grain_log_format_);
   }
-}
-
-bool Context::useFineGrainLogger() {
-  if (current_context) {
-    return current_context.load()->enable_fine_grain_logging_;
-  }
-  return false;
 }
 
 void Context::changeAllLogLevels(Levels level) {
@@ -192,6 +187,7 @@ void Context::changeAllLogLevels(spdlog::level::level_enum level) {
 void Context::enableFineGrainLogger() {
   if (current_context) {
     current_context.load()->enable_fine_grain_logging_ = true;
+    fine_grain_logging_enabled_.store(true, std::memory_order_relaxed);
     current_context.load()->fine_grain_default_level_ = current_context.load()->log_level_;
     current_context.load()->fine_grain_log_format_ = current_context.load()->log_format_;
     if (current_context.load()->log_format_ == Logger::Logger::DEFAULT_LOG_FORMAT) {
@@ -206,6 +202,7 @@ void Context::enableFineGrainLogger() {
 void Context::disableFineGrainLogger() {
   if (current_context) {
     current_context.load()->enable_fine_grain_logging_ = false;
+    fine_grain_logging_enabled_.store(false, std::memory_order_relaxed);
   }
 }
 

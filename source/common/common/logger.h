@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <cstdint>
@@ -289,7 +290,9 @@ public:
   /**
    * Same as before, with boolean returned to use in log macros.
    */
-  static bool useFineGrainLogger();
+  static bool useFineGrainLogger() {
+    return fine_grain_logging_enabled_.load(std::memory_order_relaxed);
+  }
 
   // Change the log level for all loggers (fine grained or otherwise) to the level provided.
   static void changeAllLogLevels(Levels level);
@@ -304,6 +307,9 @@ public:
 
 private:
   void activate();
+
+  // Mirrors enable_fine_grain_logging_ of the current context. Every log statement reads it.
+  inline static std::atomic<bool> fine_grain_logging_enabled_{false};
 
   const spdlog::level::level_enum log_level_;
   const std::string log_format_;
