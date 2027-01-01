@@ -4,8 +4,9 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
-#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "envoy/buffer/buffer.h"
 #include "envoy/http/stream_reset_handler.h"
@@ -15,10 +16,107 @@
 #include "source/common/common/utility.h"
 #include "source/common/event/libevent.h"
 
+#include "absl/base/optimization.h"
 #include "absl/functional/any_invocable.h"
 
 namespace Envoy {
 namespace Buffer {
+
+/**
+ * Notified when data has been drained from a buffer. Used for frequent events, as adding one does
+ * not allocate memory. Has to outlive the buffers that it is added to.
+ */
+class DrainTracker {
+public:
+  virtual ~DrainTracker() = default;
+
+  /**
+   * Called when a slice that the tracker has been added to is drained.
+   * @param count the number of times that it has been added to the slice.
+   */
+  virtual void onDrained(uint32_t count) PURE;
+};
+
+/**
+ * The trackers of a slice. Optimized for a single distinct tracker.
+ */
+class DrainTrackerList {
+public:
+  bool empty() const { return first_.tracker_ == nullptr; }
+
+  void add(DrainTracker& tracker, uint32_t count) {
+    if (first_.tracker_ == nullptr) {
+      first_ = {&tracker, count};
+    } else if (first_.tracker_ == &tracker) {
+      first_.count_ += count;
+    } else {
+      addToOthers(tracker, count);
+    }
+  }
+
+  /**
+   * Same as add() for a tracker that is not in the list.
+   */
+  void addNew(DrainTracker& tracker) {
+    if (first_.tracker_ == nullptr) {
+      first_ = {&tracker, 1};
+    } else {
+      others().push_back({&tracker, 1});
+    }
+  }
+
+  void moveTo(DrainTrackerList& destination) {
+    forEachAndClear(
+        [&destination](const Entry& entry) { destination.add(*entry.tracker_, entry.count_); });
+  }
+
+  void notifyAndClear() {
+    forEachAndClear([](const Entry& entry) { entry.tracker_->onDrained(entry.count_); });
+  }
+
+private:
+  struct Entry {
+    DrainTracker* tracker_{nullptr};
+    uint32_t count_{0};
+  };
+
+  std::vector<Entry>& others() {
+    if (others_ == nullptr) {
+      others_ = std::make_unique<std::vector<Entry>>();
+    }
+    return *others_;
+  }
+
+  void addToOthers(DrainTracker& tracker, uint32_t count) {
+    for (Entry& entry : others()) {
+      if (entry.tracker_ == &tracker) {
+        entry.count_ += count;
+        return;
+      }
+    }
+    others().push_back({&tracker, count});
+  }
+
+  template <class Callback> void forEachAndClear(Callback callback) {
+    if (first_.tracker_ == nullptr) {
+      return;
+    }
+    // The callback may change the buffer, and so move or destroy this list.
+    const Entry first = std::exchange(first_, {});
+    if (others_ == nullptr) {
+      callback(first);
+      return;
+    }
+    const std::unique_ptr<std::vector<Entry>> others = std::move(others_);
+    callback(first);
+    for (const Entry& entry : *others) {
+      callback(entry);
+    }
+  }
+
+  Entry first_;
+  std::unique_ptr<std::vector<Entry>> others_;
+};
 
 /**
  * A Slice manages a contiguous block of bytes.
@@ -100,7 +198,7 @@ public:
     base_ = rhs.base_;
     data_ = rhs.data_;
     reservable_ = rhs.reservable_;
-    drain_trackers_ = std::move(rhs.drain_trackers_);
+    drain_trackers_ = std::exchange(rhs.drain_trackers_, {});
     account_ = std::move(rhs.account_);
     fragment_ = std::move(rhs.fragment_);
 
@@ -119,7 +217,7 @@ public:
       base_ = rhs.base_;
       data_ = rhs.data_;
       reservable_ = rhs.reservable_;
-      drain_trackers_ = std::move(rhs.drain_trackers_);
+      drain_trackers_ = std::exchange(rhs.drain_trackers_, {});
       account_ = std::move(rhs.account_);
       fragment_ = std::move(rhs.fragment_);
 
@@ -288,8 +386,7 @@ public:
    * Move all drain trackers and charges from the current slice to the destination slice.
    */
   void transferDrainTrackersTo(Slice& destination) {
-    destination.drain_trackers_.splice(destination.drain_trackers_.end(), drain_trackers_);
-    ASSERT(drain_trackers_.empty());
+    drain_trackers_.moveTo(destination.drain_trackers_);
     // Slices backed by external fragments cannot be coalesced.
     ASSERT(fragment_ == nullptr);
   }
@@ -297,8 +394,9 @@ public:
   /**
    * Add a drain tracker to the slice.
    */
+  void addDrainTracker(DrainTracker& drain_tracker) { drain_trackers_.add(drain_tracker, 1); }
   void addDrainTracker(std::function<void()> drain_tracker) {
-    drain_trackers_.emplace_back(std::move(drain_tracker));
+    drain_trackers_.addNew(*new FunctionDrainTracker(std::move(drain_tracker)));
   }
 
   /**
@@ -306,14 +404,8 @@ public:
    * the drain tracker list.
    */
   void callAndClearDrainTrackersAndCharges() {
-    for (const auto& drain_tracker : drain_trackers_) {
-      drain_tracker();
-    }
-    drain_trackers_.clear();
-
-    if (account_) {
-      account_->credit(capacity_);
-      account_.reset();
+    if (!drain_trackers_.empty() || account_ != nullptr) {
+      notifyTrackersAndCreditAccount();
     }
   }
 
@@ -358,6 +450,23 @@ public:
   }
 
 protected:
+  // Deletes itself after the call.
+  class FunctionDrainTracker : public DrainTracker {
+  public:
+    explicit FunctionDrainTracker(std::function<void()> function)
+        : function_(std::move(function)) {}
+
+    void onDrained(uint32_t) override {
+      function_();
+      delete this;
+    }
+
+  private:
+    const std::function<void()> function_;
+  };
+
+  void notifyTrackersAndCreditAccount();
+
   /** Length of the byte array that base_ points to. This is also the offset in bytes from the start
    * of the slice to the end of the Reservable section. */
   uint64_t capacity_ = 0;
@@ -377,7 +486,7 @@ protected:
   uint64_t reservable_ = 0;
 
   /** Hooks to execute when the slice is destroyed. */
-  std::list<std::function<void()>> drain_trackers_;
+  DrainTrackerList drain_trackers_;
 
   /** Account associated with this slice. This may be null. When
    * coalescing with another slice, we do not transfer over their account. */
@@ -404,6 +513,7 @@ public:
   absl::Span<const uint8_t> getImmutableData() const override {
     return {slice_.data(), static_cast<absl::Span<uint8_t>::size_type>(slice_.dataSize())};
   }
+  bool isMutable() const override { return slice_.isMutable(); }
 
 private:
   friend OwnedImpl;
@@ -421,64 +531,57 @@ private:
 class SliceDeque {
 public:
   SliceDeque() : ring_(inline_ring_), capacity_(InlineRingCapacity) {}
+  ~SliceDeque() { clear(); }
 
-  SliceDeque(SliceDeque&& rhs) noexcept {
-    // This custom move constructor is needed so that ring_ will be updated properly.
-    std::move(rhs.inline_ring_, rhs.inline_ring_ + InlineRingCapacity, inline_ring_);
-    external_ring_ = std::move(rhs.external_ring_);
-    ring_ = (external_ring_ != nullptr) ? external_ring_.get() : inline_ring_;
-    start_ = rhs.start_;
-    size_ = rhs.size_;
-    capacity_ = rhs.capacity_;
-  }
-
+  // Leaves `rhs` empty.
+  SliceDeque(SliceDeque&& rhs) noexcept : SliceDeque() { moveFrom(rhs); }
   SliceDeque& operator=(SliceDeque&& rhs) noexcept {
-    // This custom assignment move operator is needed so that ring_ will be updated properly.
-    std::move(rhs.inline_ring_, rhs.inline_ring_ + InlineRingCapacity, inline_ring_);
-    external_ring_ = std::move(rhs.external_ring_);
-    ring_ = (external_ring_ != nullptr) ? external_ring_.get() : inline_ring_;
-    start_ = rhs.start_;
-    size_ = rhs.size_;
-    capacity_ = rhs.capacity_;
+    if (this != &rhs) {
+      clear();
+      moveFrom(rhs);
+    }
     return *this;
   }
 
-  void emplace_back(Slice&& slice) { // NOLINT(readability-identifier-naming)
+  template <class... Args>
+  void emplace_back(Args&&... args) { // NOLINT(readability-identifier-naming)
     growRing();
-    size_t index = internalIndex(size_);
-    ring_[index].emplace(std::move(slice));
+    new (&ring_[internalIndex(size_)].slice_) Slice(std::forward<Args>(args)...);
     size_++;
   }
 
-  void emplace_front(Slice&& slice) { // NOLINT(readability-identifier-naming)
+  template <class... Args>
+  void emplace_front(Args&&... args) { // NOLINT(readability-identifier-naming)
     growRing();
     start_ = (start_ == 0) ? capacity_ - 1 : start_ - 1;
-    ring_[start_].emplace(std::move(slice));
+    new (&ring_[start_].slice_) Slice(std::forward<Args>(args)...);
     size_++;
   }
 
   bool empty() const { return size() == 0; }
   size_t size() const { return size_; }
 
-  Slice& front() { return *ring_[start_]; }
-  const Slice& front() const { return *ring_[start_]; }
-  Slice& back() { return *ring_[internalIndex(size_ - 1)]; }
-  const Slice& back() const { return *ring_[internalIndex(size_ - 1)]; }
+  Slice& front() { return ring_[start_].slice_; }
+  const Slice& front() const { return ring_[start_].slice_; }
+  Slice& back() { return ring_[internalIndex(size_ - 1)].slice_; }
+  const Slice& back() const { return ring_[internalIndex(size_ - 1)].slice_; }
 
   Slice& operator[](size_t i) {
     ASSERT(!empty());
-    return *ring_[internalIndex(i)];
+    return ring_[internalIndex(i)].slice_;
   }
   const Slice& operator[](size_t i) const {
     ASSERT(!empty());
-    return *ring_[internalIndex(i)];
+    return ring_[internalIndex(i)].slice_;
   }
 
   void pop_front() { // NOLINT(readability-identifier-naming)
     if (size() == 0) {
       return;
     }
-    ring_[start_].reset();
+    // The trackers may add slices to the queue, which moves this one.
+    front().callAndClearDrainTrackersAndCharges();
+    front().~Slice();
     size_--;
     start_++;
     if (start_ == capacity_) {
@@ -490,7 +593,8 @@ public:
     if (size() == 0) {
       return;
     }
-    ring_[internalIndex(size_ - 1)].reset();
+    back().callAndClearDrainTrackersAndCharges();
+    back().~Slice();
     size_--;
   }
 
@@ -525,7 +629,10 @@ public:
   ConstIterator end() const noexcept { return {*this, size_}; }
 
 private:
-  constexpr static size_t InlineRingCapacity = 8;
+  // Most buffers have one or two slices at a time, and many exist for as long as their stream or
+  // connection, so that their size matters.
+  constexpr static size_t InlineRingCapacity = 2;
+  constexpr static size_t MinExternalRingCapacity = 8;
 
   size_t internalIndex(size_t index) const {
     size_t internal_index = start_ + index;
@@ -540,15 +647,12 @@ private:
     if (size_ < capacity_) {
       return;
     }
-    const size_t new_capacity = capacity_ * 2;
+    const size_t new_capacity = std::max(capacity_ * 2, MinExternalRingCapacity);
     auto new_ring = std::make_unique<Slot[]>(new_capacity);
-    size_t src = start_;
-    size_t dst = 0;
     for (size_t i = 0; i < size_; i++) {
-      new_ring[dst++] = std::move(ring_[src++]);
-      if (src == capacity_) {
-        src = 0;
-      }
+      Slice& slice = ring_[internalIndex(i)].slice_;
+      new (&new_ring[i].slice_) Slice(std::move(slice));
+      slice.~Slice();
     }
     external_ring_.swap(new_ring);
     ring_ = external_ring_.get();
@@ -556,8 +660,28 @@ private:
     capacity_ = new_capacity;
   }
 
-  // Construct slices on insertion so empty buffers avoid initializing a list per slot.
-  using Slot = std::optional<Slice>;
+  void clear() {
+    while (!empty()) {
+      pop_front();
+    }
+  }
+
+  // Requires an empty queue.
+  void moveFrom(SliceDeque& rhs) {
+    while (!rhs.empty()) {
+      emplace_back(std::move(rhs.front()));
+      rhs.pop_front();
+    }
+  }
+
+  // Holds a slice only while it is in the queue, so that empty buffers are cheap.
+  union Slot {
+    Slot() {}
+    ~Slot() {}
+
+    Slice slice_;
+  };
+
   Slot inline_ring_[InlineRingCapacity];
   std::unique_ptr<Slot[]> external_ring_;
   Slot* ring_; // points to start of either inline or external ring.
@@ -616,18 +740,26 @@ public:
 
   OverflowDetectingUInt64& operator+=(uint64_t size) {
     uint64_t new_value = value_ + size;
-    RELEASE_ASSERT(new_value >= value_, "64-bit unsigned integer overflowed");
+    if (ABSL_PREDICT_FALSE(new_value < value_)) {
+      overflow();
+    }
     value_ = new_value;
     return *this;
   }
 
   OverflowDetectingUInt64& operator-=(uint64_t size) {
-    RELEASE_ASSERT(value_ >= size, "unsigned integer underflowed");
+    if (ABSL_PREDICT_FALSE(value_ < size)) {
+      underflow();
+    }
     value_ -= size;
     return *this;
   }
 
 private:
+  // Out of line because logging would keep the operators from being inlined.
+  [[noreturn]] static void overflow();
+  [[noreturn]] static void underflow();
+
   uint64_t value_{0};
 };
 
@@ -644,6 +776,11 @@ public:
   OwnedImpl(const Instance& data);
   OwnedImpl(const void* data, uint64_t size);
   OwnedImpl(BufferMemoryAccountSharedPtr account);
+
+  /**
+   * Adds a tracker to the last slice. The buffer must not be empty.
+   */
+  void addDrainTracker(DrainTracker& drain_tracker);
 
   // Buffer::Instance
   void addDrainTracker(std::function<void()> drain_tracker) override;

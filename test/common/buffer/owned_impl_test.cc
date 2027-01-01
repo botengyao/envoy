@@ -532,6 +532,99 @@ TEST_F(OwnedImplTest, DrainTracking) {
   done.Call();
 }
 
+class CountingDrainTracker : public DrainTracker {
+public:
+  void onDrained(uint32_t count) override { counts_.push_back(count); }
+
+  std::vector<uint32_t> counts_;
+};
+
+TEST_F(OwnedImplTest, DrainTrackerIsCountedPerSlice) {
+  CountingDrainTracker tracker;
+  Buffer::OwnedImpl buffer;
+  buffer.add("a");
+  buffer.addDrainTracker(tracker);
+  buffer.addDrainTracker(tracker);
+  buffer.appendSliceForTest("b");
+  buffer.addDrainTracker(tracker);
+  ASSERT_EQ(2, buffer.sliceCount());
+
+  buffer.drain(1);
+  EXPECT_THAT(tracker.counts_, testing::ElementsAre(2));
+  buffer.drain(1);
+  EXPECT_THAT(tracker.counts_, testing::ElementsAre(2, 1));
+}
+
+TEST_F(OwnedImplTest, SeveralDrainTrackersOnOneSlice) {
+  CountingDrainTracker tracker1;
+  CountingDrainTracker tracker2;
+  testing::MockFunction<void()> function1;
+  testing::MockFunction<void()> function2;
+  {
+    Buffer::OwnedImpl buffer;
+    buffer.add("abc");
+    buffer.addDrainTracker(tracker1);
+    buffer.addDrainTracker(function1.AsStdFunction());
+    buffer.addDrainTracker(tracker2);
+    buffer.addDrainTracker(tracker1);
+    buffer.addDrainTracker(function2.AsStdFunction());
+    buffer.addDrainTracker(tracker2);
+    buffer.addDrainTracker(tracker2);
+    buffer.drain(2);
+    EXPECT_TRUE(tracker1.counts_.empty());
+
+    testing::InSequence s;
+    EXPECT_CALL(function1, Call());
+    EXPECT_CALL(function2, Call());
+  }
+  EXPECT_THAT(tracker1.counts_, testing::ElementsAre(2));
+  EXPECT_THAT(tracker2.counts_, testing::ElementsAre(3));
+}
+
+// Writing to the buffer may move the slice that is being drained.
+TEST_F(OwnedImplTest, DrainTrackerChangesBuffer) {
+  for (uint32_t slices = 1; slices < 8; ++slices) {
+    testing::StrictMock<testing::MockFunction<void()>> added;
+    testing::StrictMock<testing::MockFunction<void()>> last;
+    Buffer::OwnedImpl buffer;
+    buffer.appendSliceForTest("first");
+    buffer.addDrainTracker([&]() {
+      buffer.addDrainTracker(added.AsStdFunction());
+      buffer.appendSliceForTest("new");
+    });
+    buffer.addDrainTracker(last.AsStdFunction());
+    for (uint32_t i = 1; i < slices; ++i) {
+      buffer.appendSliceForTest("other");
+    }
+    testing::InSequence s;
+    EXPECT_CALL(last, Call());
+    EXPECT_CALL(added, Call());
+    buffer.drain(5);
+    EXPECT_EQ(slices, buffer.sliceCount());
+    buffer.drain(buffer.length());
+  }
+}
+
+// A small slice is copied to the end of the previous one, whose trackers then stand for both.
+TEST_F(OwnedImplTest, DrainTrackersOfJoinedSlices) {
+  CountingDrainTracker tracker1;
+  CountingDrainTracker tracker2;
+  Buffer::OwnedImpl source;
+  source.add("b");
+  source.addDrainTracker(tracker2);
+  source.addDrainTracker(tracker1);
+  Buffer::OwnedImpl buffer;
+  buffer.add("a");
+  buffer.addDrainTracker(tracker1);
+  buffer.move(source);
+  ASSERT_EQ(1, buffer.sliceCount());
+  EXPECT_TRUE(tracker1.counts_.empty());
+
+  buffer.drain(2);
+  EXPECT_THAT(tracker1.counts_, testing::ElementsAre(2));
+  EXPECT_THAT(tracker2.counts_, testing::ElementsAre(1));
+}
+
 TEST_F(OwnedImplTest, MoveDrainTrackersWhenTransferingSlices) {
   testing::InSequence s;
 
