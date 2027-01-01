@@ -25,6 +25,7 @@
 #include "source/common/stream_info/utility.h"
 #include "source/common/tracing/http_tracer_impl.h"
 
+#include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 
@@ -144,8 +145,15 @@ ConnectionManagerUtility::MutateRequestHeadersResult ConnectionManagerUtility::m
   request_headers.removeProxyConnection();
   request_headers.removeTransferEncoding();
 
-  // Sanitize referer field if exists.
-  auto result = request_headers.get(Http::CustomHeaders::get().Referer);
+  // Sanitize referer field if exists. This does not use get(), which builds a map of all headers,
+  // as many requests do not need that map for anything else.
+  absl::InlinedVector<const HeaderEntry*, 1> result;
+  request_headers.iterate([&result](const HeaderEntry& header) {
+    if (header.key() == Http::CustomHeaders::get().Referer.get()) {
+      result.push_back(&header);
+    }
+    return HeaderMap::Iterate::Continue;
+  });
   if (!result.empty()) {
     if (result.size() > 1 || !Utility::isValidRefererValue(result[0]->value().getStringView())) {
       // A request header shouldn't have multiple referer field.
