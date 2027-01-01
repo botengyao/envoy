@@ -1,0 +1,47 @@
+cycles: how many times cheaper than base-ng [95% interval of the median]
+  headers       base-ng     63.2 k/req  | base-og 0.953 [0.938,0.974]  | new 1.313 [1.265,1.334]  | both 1.332 [1.294,1.346]  | new-ng 1.110 [1.069,1.134]
+  unary         base-ng     93.3 k/req  | base-og 0.954 [0.943,0.988]  | new 1.257 [1.216,1.354]  | both 1.317 [1.282,1.377]  | new-ng 1.113 [1.089,1.163]
+  issue_40070   base-ng    202.3 k/req  | base-og 1.071 [1.004,1.122]  | new 1.785 [1.759,1.817]  | both 1.795 [1.706,1.832]  | new-ng 1.057 [1.014,1.071]
+  many_headers  base-ng    452.0 k/req  | base-og 0.918 [0.905,0.924]  | new 1.948 [1.849,1.974]  | both 1.874 [1.822,1.911]  | new-ng 1.036 [1.015,1.066]
+  browser       base-ng    133.7 k/req  | base-og 0.936 [0.903,0.948]  | new 1.176 [1.139,1.226]  | both 1.189 [1.109,1.249]  | new-ng 1.066 [1.052,1.098]
+  server_stream base-ng    399.5 k/req  | base-og 0.955 [0.919,0.977]  | new 1.337 [1.296,1.369]  | both 1.544 [1.486,1.594]  | new-ng 1.168 [1.156,1.203]
+  client_stream base-ng   1058.1 k/req  | base-og 1.000 [0.982,1.007]  | new 1.005 [0.990,1.015]  | both 1.924 [1.808,1.967]  | new-ng 1.002 [0.975,1.019]
+  download      base-ng   1798.3 k/req  | base-og 1.017 [0.997,1.034]  | new 1.115 [1.088,1.170]  | both 1.119 [1.114,1.140]  | new-ng 1.067 [1.041,1.083]
+  upload        base-ng   1573.0 k/req  | base-og 1.009 [0.999,1.052]  | new 1.066 [1.018,1.089]  | both 1.051 [1.008,1.129]  | new-ng 1.020 [0.976,1.077]
+  mixed         base-ng    207.5 k/req  | base-og 0.961 [0.931,1.001]  | new 1.276 [1.270,1.316]  | both 1.405 [1.382,1.438]  | new-ng 1.094 [1.079,1.122]
+  geomean                              | base-og 0.977                | new 1.300                | both 1.425                | new-ng 1.072
+instructions: how many times cheaper than base-ng [95% interval of the median]
+  headers       base-ng    172.4 k/req  | base-og 0.874 [0.873,0.876]  | new 1.411 [1.406,1.412]  | both 1.424 [1.417,1.427]  | new-ng 1.120 [1.118,1.120]
+  unary         base-ng    217.5 k/req  | base-og 0.859 [0.858,0.860]  | new 1.450 [1.447,1.456]  | both 1.457 [1.451,1.459]  | new-ng 1.151 [1.150,1.157]
+  issue_40070   base-ng    395.4 k/req  | base-og 0.947 [0.945,0.949]  | new 1.554 [1.545,1.555]  | both 1.556 [1.542,1.564]  | new-ng 1.078 [1.073,1.080]
+  many_headers  base-ng   1340.3 k/req  | base-og 0.933 [0.932,0.934]  | new 1.633 [1.632,1.638]  | both 1.633 [1.632,1.637]  | new-ng 1.042 [1.042,1.044]
+  browser       base-ng    262.0 k/req  | base-og 0.833 [0.830,0.835]  | new 1.329 [1.328,1.331]  | both 1.332 [1.328,1.337]  | new-ng 1.144 [1.142,1.147]
+  server_stream base-ng   1041.6 k/req  | base-og 0.852 [0.852,0.855]  | new 1.641 [1.635,1.647]  | both 2.376 [2.329,2.441]  | new-ng 1.344 [1.340,1.348]
+  client_stream base-ng   1651.9 k/req  | base-og 0.911 [0.900,0.925]  | new 1.253 [1.233,1.271]  | both 2.361 [2.296,2.486]  | new-ng 1.153 [1.143,1.166]
+  download      base-ng   2505.2 k/req  | base-og 0.926 [0.921,0.929]  | new 1.247 [1.238,1.250]  | both 1.236 [1.234,1.244]  | new-ng 1.194 [1.186,1.196]
+  upload        base-ng   2535.3 k/req  | base-og 0.949 [0.936,0.953]  | new 1.202 [1.189,1.208]  | both 1.203 [1.191,1.217]  | new-ng 1.169 [1.159,1.175]
+  mixed         base-ng    427.8 k/req  | base-og 0.875 [0.873,0.878]  | new 1.452 [1.448,1.454]  | both 1.585 [1.583,1.591]  | new-ng 1.164 [1.162,1.167]
+  geomean                              | base-og 0.895                | new 1.409                | both 1.573                | new-ng 1.153
+CPU time: how many times cheaper than base-ng [95% interval of the median]
+  headers       base-ng     16.2 us/req  | base-og 0.972 [0.861,1.014]  | new 1.278 [1.219,1.324]  | both 1.281 [1.249,1.355]  | new-ng 1.073 [1.025,1.132]
+  unary         base-ng     23.9 us/req  | base-og 0.970 [0.943,1.000]  | new 1.267 [1.237,1.360]  | both 1.307 [1.283,1.363]  | new-ng 1.101 [1.063,1.145]
+  issue_40070   base-ng     47.8 us/req  | base-og 1.071 [0.972,1.138]  | new 1.741 [1.629,1.796]  | both 1.630 [1.588,1.756]  | new-ng 0.984 [0.949,1.035]
+  many_headers  base-ng    106.2 us/req  | base-og 0.920 [0.907,0.925]  | new 1.870 [1.782,1.956]  | both 1.711 [1.648,1.776]  | new-ng 1.008 [0.983,1.060]
+  browser       base-ng     32.4 us/req  | base-og 0.944 [0.905,0.986]  | new 1.165 [1.143,1.213]  | both 1.190 [1.131,1.208]  | new-ng 1.068 [1.052,1.079]
+  server_stream base-ng    104.0 us/req  | base-og 0.968 [0.930,1.014]  | new 1.442 [1.391,1.473]  | both 1.628 [1.574,1.701]  | new-ng 1.205 [1.135,1.261]
+  client_stream base-ng    247.7 us/req  | base-og 1.004 [0.979,1.023]  | new 1.004 [0.991,1.015]  | both 1.890 [1.779,1.937]  | new-ng 1.005 [0.972,1.021]
+  download      base-ng    427.6 us/req  | base-og 1.017 [0.996,1.038]  | new 1.115 [1.086,1.135]  | both 1.120 [1.105,1.142]  | new-ng 1.067 [1.035,1.084]
+  upload        base-ng    398.2 us/req  | base-og 0.997 [0.985,1.043]  | new 1.046 [1.030,1.077]  | both 1.075 [1.018,1.107]  | new-ng 1.015 [0.983,1.062]
+  mixed         base-ng     56.4 us/req  | base-og 0.996 [0.931,1.010]  | new 1.321 [1.301,1.345]  | both 1.362 [1.329,1.418]  | new-ng 1.082 [1.012,1.109]
+  geomean                               | base-og 0.985                | new 1.299                | both 1.395                | new-ng 1.059
+busy (CPU time / wall time, percent)
+  headers        base-ng 98  base-og 98  new 96  both 97  new-ng 97
+  unary          base-ng 98  base-og 98  new 95  both 97  new-ng 97
+  issue_40070    base-ng 98  base-og 99  new 98  both 98  new-ng 98
+  many_headers   base-ng 100  base-og 100  new 99  both 98  new-ng 99
+  browser        base-ng 98  base-og 98  new 98  both 97  new-ng 98
+  server_stream  base-ng 99  base-og 99  new 99  both 100  new-ng 99
+  client_stream  base-ng 87  base-og 87  new 86  both 41  new-ng 86
+  download       base-ng 100  base-og 100  new 100  both 100  new-ng 100
+  upload         base-ng 99  base-og 99  new 99  both 99  new-ng 99
+  mixed          base-ng 98  base-og 98  new 98  both 99  new-ng 98

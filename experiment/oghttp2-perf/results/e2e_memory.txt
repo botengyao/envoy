@@ -1,0 +1,2 @@
+idle downstream connection   base-ng 47860 bytes  | base-og 24511 bytes, 1.95 times less  | new 18729 bytes, 2.56 times less  | both 18722 bytes, 2.56 times less  | new-ng 47276 bytes, 1.01 times less
+proxied stream that waits    base-ng 22641 bytes  | base-og 22407 bytes, 1.01 times less  | new 14893 bytes, 1.52 times less  | both 13357 bytes, 1.70 times less  | new-ng 15219 bytes, 1.49 times less

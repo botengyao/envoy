@@ -1,0 +1,11 @@
+cycles: how many times cheaper than base-ng [95% interval of the median]
+  tokens        base-ng    845.6 k/req  | base-og 1.012 [0.976,1.092]  | new 1.179 [1.115,1.231]  | both 1.194 [1.075,1.258]
+  geomean                              | base-og 1.012                | new 1.179                | both 1.194
+instructions: how many times cheaper than base-ng [95% interval of the median]
+  tokens        base-ng    978.7 k/req  | base-og 0.899 [0.885,0.928]  | new 1.230 [1.194,1.240]  | both 1.225 [1.184,1.241]
+  geomean                              | base-og 0.899                | new 1.230                | both 1.225
+CPU time: how many times cheaper than base-ng [95% interval of the median]
+  tokens        base-ng    464.6 us/req  | base-og 0.993 [0.925,1.065]  | new 1.116 [1.074,1.153]  | both 1.116 [1.063,1.175]
+  geomean                               | base-og 0.993                | new 1.116                | both 1.116
+busy (CPU time / wall time, percent)
+  tokens         base-ng 20  base-og 20  new 18  both 18
